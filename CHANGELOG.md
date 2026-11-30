@@ -27,6 +27,16 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (`ConnectError`, `FileNotFoundError`) keeps it and gets a note; where the SDK only raised
   `ExceptionGroup: unhandled errors in a TaskGroup` (Streamable HTTP), an `MCPConnectionError`
   gives the server and the cause.
+- `auth` on the HTTP MCP servers (`MCPServerStreamableHttp`, `MCPServerSse`): an `httpx2.Auth`,
+  such as the OAuth providers of the MCP SDK (`OAuthClientProvider`,
+  `ClientCredentialsOAuthProvider`). The provider gets its token and renews it when the server
+  answers 401, also in the middle of a run. Headers given as a function are sent to the MCP
+  server only, not to the authorization server.
+- An HTTP status the server answered is reported. A Streamable HTTP server that refuses the
+  connection raises `MCPConnectionError` with the server and the status (`HTTP 401 Unauthorized`,
+  `HTTP 404 Not Found` for a wrong URL) where the SDK raised an `ExceptionGroup` around
+  `Server returned an error response` or `Not Found`. A tool call refused during a run keeps its
+  `MCPError`, and its message ends with the status, which the model reads in the tool result.
 - `read_timeout` on the three MCP servers: the seconds a server has to answer a tool call, so
   that a stdio server that hangs does not block a run forever. No limit by default, as before.
 - Async tools: `Tool(async_function)` and `BaseTool._arun`. `arun` and `arun_stream` await them

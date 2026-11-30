@@ -264,9 +264,49 @@ async def chat(question: str, token: str = Depends(user_token)):
 
 The function runs in the context the run started in, so set the user before `arun`. Nothing is shared between two runs: each has its own session, its own credentials and its own tool list.
 
+For a server protected by OAuth, `auth` takes an `httpx2.Auth`, such as the providers of the MCP SDK. The provider finds the authorization server, gets a token, sends it, and gets a new one when the server answers 401, also in the middle of a run:
+
+```python
+from mcp.client.auth.extensions.client_credentials import ClientCredentialsOAuthProvider
+
+
+class MemoryStorage:
+    """Where the provider keeps its token. Use your database to keep it across restarts."""
+
+    tokens = client = None
+
+    async def get_tokens(self):
+        return self.tokens
+
+    async def set_tokens(self, tokens):
+        self.tokens = tokens
+
+    async def get_client_info(self):
+        return self.client
+
+    async def set_client_info(self, client):
+        self.client = client
+
+
+docs = MCPServerStreamableHttp(
+    {
+        "url": "https://mcp.example.com/mcp",
+        "auth": ClientCredentialsOAuthProvider(
+            server_url="https://mcp.example.com/mcp",
+            issuer="https://auth.example.com",
+            storage=MemoryStorage(),
+            client_id="...",
+            client_secret="...",
+        ),
+    }
+)
+```
+
+A provider holds the token of one identity. When each user signs in to the server (`OAuthClientProvider`, authorization code flow), build one server object per user, with that user's provider and storage. `headers` and `auth` can be used together: the headers are sent to the MCP server only, never to the authorization server.
+
 - `tool_prefix="docs"` names the tools `docs_<name>`, to tell apart two servers that have a tool of the same name.
 - `read_timeout` (seconds, no limit by default) is the time a server has to answer a tool call, on the three transports.
-- A server that cannot be reached fails the run; the error names it.
+- A server that cannot be reached fails the run; the error names it, with the HTTP status when the server answered one (`MCP server docs: connection failed: HTTP 401 Unauthorized`). A call refused during a run does not fail the run: the model reads the status in the tool result.
 - A function tool can be async too (`Tool(async_function)`); it runs on the caller's event loop.
 
 ## Coding Agent
