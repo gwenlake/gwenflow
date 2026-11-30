@@ -605,3 +605,213 @@ def test_async_agent_discovers_and_calls_mcp_tools(sse_endpoint, stream):
         session.call_tool.assert_awaited_once_with("get_weather", {"city": "Paris"})
 
     asyncio.run(run())
+
+
+def test_sync_run_in_an_event_loop_points_to_the_async_run():
+    """A FastAPI route that calls `agent.run()`: the error names the method to use, on the agent."""
+    from gwenflow import Agent, ChatOpenAI
+
+    agent = Agent(llm=ChatOpenAI(api_key="test"), mcp_servers=[MCPServerSse(MCPServerSseParams(url="https://x"))])
+
+    async def route():
+        for run in (lambda: agent.run("hi"), lambda: list(agent.run_stream("hi"))):
+            with pytest.raises(RuntimeError, match=r"agent\.arun\(\.\.\.\)` or `agent\.arun_stream"):
+                run()
+
+    asyncio.run(route())
+
+
+def test_async_function_tool_runs_behind_run():
+    """`_run` is what a caller driving the tool itself calls, in a thread (the durable activity)."""
+    from gwenflow import Tool
+
+    async def fetch(query: str) -> str:
+        """Fetches."""
+        return f"found {query}"
+
+    tool = Tool(fetch)
+    assert tool._run(query="x") == "found x"
+    assert asyncio.run(asyncio.to_thread(tool._run, query="x")) == "found x"
+
+
+# ---------------------------------------------------------------------------
+# One session per async run
+# ---------------------------------------------------------------------------
+
+STDIO_SERVER = """import os
+from mcp.server import MCPServer
+
+server = MCPServer("test")
+with open({log!r}, "a") as log:
+    log.write(str(os.getpid()) + "\\n")
+
+@server.tool()
+def echo(message: str) -> str:
+    return message
+
+server.run(transport="stdio")
+"""
+
+
+def _agent_calling(server, calls):
+    from gwenflow import Agent, ChatOpenAI
+    from gwenflow.types import ModelResponse
+    from gwenflow.types import TextContent as Text
+
+    agent = Agent(llm=ChatOpenAI(api_key="test"), mcp_servers=[server])
+    agent.history.tokenizer_fn = len
+    turns = [ModelResponse(parts=calls, finish_reason="tool_calls"), ModelResponse(parts=[Text(content="done")])]
+    script = iter(turns)
+
+    async def reply(input):
+        return next(script)
+
+    async def chunks(input):
+        yield await reply(input)
+
+    agent.llm.ainvoke = reply
+    agent.llm.astream = chunks
+    return agent
+
+
+def test_async_run_starts_a_stdio_server_once(tmp_path):
+    """The discovery and the tool calls of a run share one session, so one process."""
+    from gwenflow.types import ToolCall
+
+    log = tmp_path / "pids.log"
+    script = tmp_path / "stdio_server.py"
+    script.write_text(STDIO_SERVER.format(log=str(log)), encoding="utf-8")
+    server = MCPServerStdio({"command": sys.executable, "args": [str(script)]})
+    calls = [ToolCall(id=f"c{i}", name="echo", arguments=json.dumps({"message": f"m{i}"})) for i in (1, 2)]
+
+    async def run():
+        async with asyncio.timeout(30):
+            agent = _agent_calling(server, calls)
+            await agent.arun("echo twice")
+            return [json.loads(m.content)["text"] for m in agent.history.messages if m.role == "tool"]
+
+    assert sorted(asyncio.run(run())) == ["m1", "m2"]
+    assert len(log.read_text().split()) == 1
+
+
+def test_dropped_stream_closes_its_session_from_another_task(tmp_path):
+    """A consumer that stops reading: the finalizer closes the session without an anyio error."""
+    import gc
+
+    from gwenflow.types import ToolCall
+
+    log = tmp_path / "pids.log"
+    script = tmp_path / "stdio_server.py"
+    script.write_text(STDIO_SERVER.format(log=str(log)), encoding="utf-8")
+    server = MCPServerStdio({"command": sys.executable, "args": [str(script)]})
+    errors = []
+
+    async def run():
+        asyncio.get_running_loop().set_exception_handler(lambda loop, context: errors.append(context))
+        async with asyncio.timeout(30):
+            agent = _agent_calling(server, [ToolCall(id="c1", name="echo", arguments='{"message": "m"}')])
+            stream = agent.arun_stream("echo")
+            await anext(stream)
+            assert [t for t in asyncio.all_tasks() if t.get_name().startswith("mcp:")]  # the session is open
+            del stream  # dropped: the loop finalizes it in a task of its own
+            gc.collect()
+            for _ in range(100):
+                await asyncio.sleep(0.05)
+                if not [t for t in asyncio.all_tasks() if t.get_name().startswith("mcp:")]:
+                    break
+            return [t.get_name() for t in asyncio.all_tasks() if t.get_name().startswith("mcp:")]
+
+    assert asyncio.run(run()) == []
+    assert errors == []
+
+
+def test_unreachable_server_fails_the_run_with_its_name():
+    from gwenflow.tools import MCPServerStreamableHttp
+    from gwenflow.tools.mcp import MCPConnectionError
+
+    server = MCPServerStreamableHttp({"url": "http://127.0.0.1:9/mcp", "timeout": 2}, name="docs")
+
+    async def run():
+        await _agent_calling(server, []).arun("hi")
+
+    with pytest.raises(MCPConnectionError, match="MCP server docs: connection failed: ConnectError"):
+        asyncio.run(run())
+
+
+def test_connection_errors_that_had_a_type_keep_it():
+    """Unchanged for the callers that catch them; the traceback now names the server."""
+    server = MCPServerStdio({"command": "no-such-mcp-binary"}, name="files")
+
+    with pytest.raises(FileNotFoundError) as error:
+        asyncio.run(server.aget_tools())
+    assert error.value.__notes__ == ["MCP server files: connection failed"]
+
+
+def test_tool_prefix_names_the_tools_and_calls_the_server_with_its_own_names(sse_endpoint):
+    session, _ = sse_endpoint
+    server = MCPServerSse({"url": "https://x"}, tool_prefix="docs")
+
+    async def run():
+        (tool,) = await server.aget_tools()
+        assert tool.name == "docs_get_weather"
+        await tool.arun(city="Paris")
+
+    asyncio.run(run())
+    session.call_tool.assert_awaited_once_with("get_weather", {"city": "Paris"})
+
+
+def test_tools_of_the_same_name_are_reported(sse_endpoint, monkeypatch):
+    from gwenflow import Agent, ChatOpenAI
+    from gwenflow.agents import agent as agent_module
+
+    warnings = []
+    monkeypatch.setattr(agent_module.logger, "warning", warnings.append)
+    servers = [MCPServerSse({"url": "https://a"}), MCPServerSse({"url": "https://b"})]
+    tools = asyncio.run(Agent(llm=ChatOpenAI(api_key="test"), mcp_servers=servers).aget_all_tools())
+    assert [t.name for t in tools] == ["get_weather", "get_weather"]
+    assert len(warnings) == 1 and "get_weather" in warnings[0] and "tool_prefix" in warnings[0]
+
+
+def test_hanging_stdio_server_times_out(tmp_path):
+    from mcp.shared.exceptions import MCPError as SDKError
+
+    script = tmp_path / "slow_server.py"
+    script.write_text(
+        """import time
+from mcp.server import MCPServer
+
+server = MCPServer("test")
+
+@server.tool()
+def slow() -> str:
+    time.sleep(60)
+    return "late"
+
+server.run(transport="stdio")
+""",
+        encoding="utf-8",
+    )
+    server = MCPServerStdio({"command": sys.executable, "args": [str(script)], "read_timeout": 1})
+
+    async def run():
+        async with asyncio.timeout(20), server:
+            await server.call_tool("slow", None)
+
+    with pytest.raises((SDKError, TimeoutError)):
+        asyncio.run(run())
+
+
+def test_lost_session_falls_back_on_a_connection_per_operation(sse_endpoint):
+    _, events = sse_endpoint
+    server = MCPServerSse({"url": "https://x"})
+
+    async def run():
+        session = await server.open_session()
+        with server.bind_session(session):
+            await server.aget_tools()  # through the session
+            await session.close()
+            assert not session.alive
+            await server.aget_tools()  # the session is gone: a connection of its own
+
+    asyncio.run(run())
+    assert [event for event, _ in events] == ["connect", "cleanup", "connect", "cleanup"]

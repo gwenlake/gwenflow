@@ -4,8 +4,8 @@ import abc
 import asyncio
 import inspect
 import json
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager, nullcontext
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -13,7 +13,23 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from typing_extensions import NotRequired, TypedDict
 
+from gwenflow.logger import logger
 from gwenflow.tools.tool import BaseTool, _require_sync_context
+
+DEFAULT_SSE_READ_TIMEOUT = 300
+"""Seconds an HTTP MCP server may stay silent on an open stream."""
+
+SHUTDOWN_GRACE_SECONDS = 3
+"""Seconds a session has to close before its task is cancelled (a subprocess that hangs)."""
+
+
+class MCPConnectionError(RuntimeError):
+    """An MCP server could not be reached, where the SDK only reports a group of errors.
+
+    The message names the server and the cause. A failure that already has a
+    type of its own (`ConnectError`, `FileNotFoundError`) is raised as it is.
+    """
+
 
 if TYPE_CHECKING:
     # The `mcp` SDK drags a whole Starlette/uvicorn stack in (~14 MiB of RSS) that
@@ -85,6 +101,12 @@ def _result_to_str(result: CallToolResult) -> str:
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
+def _root_cause(error: BaseException) -> BaseException:
+    while isinstance(error, BaseExceptionGroup) and error.exceptions:
+        error = error.exceptions[0]
+    return error
+
+
 _Headers = Mapping[str, str]
 _HeaderSource = _Headers | Callable[[], _Headers | Awaitable[_Headers]]
 
@@ -99,8 +121,10 @@ async def _resolve_headers(source: _HeaderSource | None) -> dict[str, str] | Non
 class MCPServerSseParams(TypedDict):
     url: str
     headers: NotRequired[_HeaderSource]
+    """A mapping, or a function (async or not) called for every HTTP request."""
     timeout: NotRequired[float]
     sse_read_timeout: NotRequired[float]
+    read_timeout: NotRequired[float]
 
 
 class MCPServerStreamableHttpParams(MCPServerSseParams):
@@ -114,6 +138,7 @@ class MCPServerStdioParams(TypedDict):
     cwd: NotRequired[str | Path]
     encoding: NotRequired[str]
     encoding_error_handler: NotRequired[Literal["strict", "ignore", "replace"]]
+    read_timeout: NotRequired[float]
 
 
 class MCPServer(abc.ABC):
@@ -198,15 +223,79 @@ class _BoundSession:
         return await self.api.call_tool(name, arguments)
 
 
+class MCPSession:
+    """A connection to an MCP server, kept open by a task of its own.
+
+    The SDK's transports must be closed by the task that opened them. Owning
+    the connection in a dedicated task lets any task open, use and close the
+    session: an agent run, the tool calls it awaits in parallel, the finalizer
+    of a stream its consumer dropped.
+    """
+
+    def __init__(self, server: _SessionMCPServer) -> None:
+        self.server = server
+        self.bound: _BoundSession | None = None
+        self._ready = asyncio.Event()
+        self._closing = asyncio.Event()
+        self._error: BaseException | None = None
+        self._task: asyncio.Task | None = None
+
+    @classmethod
+    async def open(cls, server: _SessionMCPServer) -> MCPSession:
+        session = cls(server)
+        session._task = asyncio.create_task(session._own(), name=f"mcp:{server.name}")
+        try:
+            await session._ready.wait()
+        except BaseException:
+            session._task.cancel()
+            raise
+        if session._error is not None:
+            raise session._error
+        return session
+
+    async def _own(self) -> None:
+        try:
+            async with self.server._open_client() as bound:
+                self.bound = bound
+                self._ready.set()
+                await self._closing.wait()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            if not self._ready.is_set():
+                self._error = e
+            else:
+                logger.warning(f"MCP server {self.server.name}: connection lost: {_root_cause(e)}")
+        finally:
+            self.bound = None
+            self._ready.set()
+
+    @property
+    def alive(self) -> bool:
+        return self.bound is not None and self._task is not None and not self._task.done()
+
+    async def close(self) -> None:
+        if self._task is None or self._task.done():
+            return
+        self._closing.set()
+        _, pending = await asyncio.wait({self._task}, timeout=SHUTDOWN_GRACE_SECONDS)
+        if pending:
+            logger.warning(f"MCP server {self.server.name}: session did not close in time, cancelling it")
+            self._task.cancel()
+            await asyncio.wait({self._task})
+
+
 class _SessionMCPServer(MCPServer, abc.ABC):
     """Base for MCP servers that communicate via a ClientSession."""
 
     _connect_mode: Literal["auto", "legacy"] = "auto"
     _streamable_http = False
 
-    def __init__(self) -> None:
+    def __init__(self, tool_prefix: str | None = None) -> None:
+        self.tool_prefix = tool_prefix
         self._bound: ContextVar[_BoundSession | None] = ContextVar("mcp_session", default=None)
         self._exit_stack: ContextVar[AsyncExitStack | None] = ContextVar("mcp_exit_stack", default=None)
+        self._session: ContextVar[MCPSession | None] = ContextVar("mcp_run_session", default=None)
 
     @property
     def session(self) -> ClientSession | None:
@@ -221,28 +310,81 @@ class _SessionMCPServer(MCPServer, abc.ABC):
     def _create_streams(self) -> Transport:
         pass
 
+    def _read_timeout(self) -> float | None:
+        """Seconds a server has to answer one request (`read_timeout`); no limit unless asked."""
+        return getattr(self, "params", {}).get("read_timeout")
+
     @asynccontextmanager
     async def _open_client(self) -> AsyncIterator[_BoundSession]:
         from mcp import Client
 
-        async with Client(self._create_streams(), mode=self._connect_mode, cache=None) as client:
-            yield _BoundSession(client.session, client, self._streamable_http)
+        connected = False
+        try:
+            async with Client(
+                self._create_streams(),
+                mode=self._connect_mode,
+                cache=None,
+                read_timeout_seconds=self._read_timeout(),
+            ) as client:
+                connected = True
+                yield _BoundSession(client.session, client, self._streamable_http)
+        except Exception as e:
+            cause = _root_cause(e)
+            if connected or not isinstance(cause, (OSError, TimeoutError, _transport_errors())):
+                raise
+            if not isinstance(e, BaseExceptionGroup):
+                # The error keeps its type (`ConnectError`, `FileNotFoundError`); its traceback names the server.
+                e.add_note(f"MCP server {self.name}: connection failed")
+                raise
+            # A bare "unhandled errors in a TaskGroup" says nothing: name the server and the cause.
+            raise MCPConnectionError(
+                f"MCP server {self.name}: connection failed: {type(cause).__name__}: {cause}"
+            ) from e
+
+    async def open_session(self) -> MCPSession:
+        """Open a session to keep for several operations; `bind_session` gives it to the current context."""
+        return await MCPSession.open(self)
+
+    @contextmanager
+    def bind_session(self, session: MCPSession) -> Iterator[None]:
+        """Route the discovery and the tool calls of the current context through `session`."""
+        token = self._session.set(session)
+        try:
+            yield
+        finally:
+            self._session.reset(token)
+
+    def _run_session(self) -> _BoundSession | None:
+        session = self._session.get()
+        return session.bound if session is not None and session.alive else None
+
+    def _client(self) -> AbstractAsyncContextManager[_BoundSession]:
+        """The connection of a discovery or of a discovered tool's call.
+
+        The session of the run when one is bound (see `bind_session`), else the
+        explicit session (`connect()`) when it may be shared, else a connection
+        opened for this one operation.
+        """
+        bound = self._run_session() or self._shared_session()
+        return nullcontext(bound) if bound is not None else self._open_client()
+
+    def _shared_session(self) -> _BoundSession | None:
+        """The explicit session of the current task, when its operations may share it."""
+        return self._bound.get()
 
     async def aget_tools(self) -> list[BaseTool]:
-        # Discovery and wrapped calls may overlap on a shared server configuration.
-        # Each operation owns its transport, credentials and cleanup in the same task.
-        async with self._open_client() as client:
+        async with self._client() as client:
             definitions = await client.list_tools()
         return [self._as_tool(tool) for tool in definitions]
 
     def _as_tool(self, mcp_tool: MCPToolDef) -> BaseTool:
         async def call(**kwargs: Any) -> str:
-            async with self._open_client() as client:
+            async with self._client() as client:
                 result = await client.call_tool(mcp_tool.name, kwargs or None)
             return _result_to_str(result)
 
         return _MCPTool(
-            _mcp_name=mcp_tool.name,
+            _mcp_name=f"{self.tool_prefix}_{mcp_tool.name}" if self.tool_prefix else mcp_tool.name,
             _mcp_description=mcp_tool.description or "",
             _mcp_parameters=mcp_tool.input_schema,
             function=call,
@@ -261,10 +403,13 @@ class _SessionMCPServer(MCPServer, abc.ABC):
             await stack.aclose()
 
     def _request_client(self) -> AbstractAsyncContextManager[_BoundSession]:
-        bound = self._bound.get()
-        if bound is None:
+        session = self._run_session()
+        if session is not None:
+            return nullcontext(session)
+        if self._bound.get() is None:
             raise RuntimeError(f"MCP server {self.name} not connected. Call connect() first.")
-        return nullcontext(bound)
+        bound = self._shared_session()
+        return nullcontext(bound) if bound is not None else self._open_client()
 
     async def list_tools(self) -> list[MCPToolDef]:
         async with self._request_client() as client:
@@ -282,15 +427,42 @@ class _SessionMCPServer(MCPServer, abc.ABC):
         await self.cleanup()
 
 
+def _transport_errors() -> type[BaseException]:
+    import httpx2
+
+    return httpx2.HTTPError
+
+
 class _HttpMCPServer(_SessionMCPServer):
     params: MCPServerSseParams
 
-    def _request_client(self) -> AbstractAsyncContextManager[_BoundSession]:
-        # HTTP headers belong to the transport. Open one per operation when
-        # the caller supplies credentials dynamically, including for raw calls.
+    def _shared_session(self) -> _BoundSession | None:
+        # Headers given as a function change with the caller: an explicit session an
+        # application keeps open may serve several users, so each operation opens its
+        # own connection, with its own credentials and its own listing.
         if callable(self.params.get("headers")):
-            return self._open_client()
-        return super()._request_client()
+            return None
+        return super()._shared_session()
+
+    def _http_client(self, timeout: Any, first_headers: _Headers | None = None, **options: Any) -> Any:
+        """The HTTP client of one connection.
+
+        Headers given as a function are asked for again before every HTTP
+        request, so the session an agent keeps for a whole run still sends a
+        fresh token with each tool call. `first_headers` are the ones already
+        resolved for the first request.
+        """
+        import httpx2
+
+        source = self.params.get("headers")
+        if not callable(source):
+            return httpx2.AsyncClient(headers=dict(source) if source else None, timeout=timeout, **options)
+        resolved = [first_headers] if first_headers is not None else []
+
+        async def refresh(request: Any) -> None:
+            request.headers.update(resolved.pop() if resolved else await _resolve_headers(source) or {})
+
+        return httpx2.AsyncClient(timeout=timeout, event_hooks={"request": [refresh]}, **options)
 
 
 class MCPServerSse(_HttpMCPServer):
@@ -302,8 +474,9 @@ class MCPServerSse(_HttpMCPServer):
         self,
         params: MCPServerSseParams,
         name: str | None = None,
+        tool_prefix: str | None = None,
     ) -> None:
-        super().__init__()
+        super().__init__(tool_prefix)
         self.params = params
         self._name = name or f"sse:{params['url']}"
 
@@ -313,16 +486,20 @@ class MCPServerSse(_HttpMCPServer):
 
     @asynccontextmanager
     async def _create_streams(self):
-        import httpx2
         from mcp.client.sse import sse_client
 
-        # Keep request-scoped credentials on the configured endpoint.
-        options = {"httpx_client_factory": httpx2.AsyncClient} if callable(self.params.get("headers")) else {}
+        # Our own client when the headers are a function: it asks for them at every request.
+        headers = await _resolve_headers(self.params.get("headers"))
+        options = {}
+        if callable(self.params.get("headers")):
+            options["httpx_client_factory"] = lambda headers=None, timeout=None, auth=None: self._http_client(
+                timeout, headers, auth=auth
+            )
         async with sse_client(
             url=self.params["url"],
-            headers=await _resolve_headers(self.params.get("headers")),
+            headers=headers,
             timeout=self.params.get("timeout", 5),
-            sse_read_timeout=self.params.get("sse_read_timeout", 300),
+            sse_read_timeout=self.params.get("sse_read_timeout", DEFAULT_SSE_READ_TIMEOUT),
             **options,
         ) as streams:
             yield streams
@@ -333,8 +510,10 @@ class MCPServerStreamableHttp(_HttpMCPServer):
 
     _streamable_http = True
 
-    def __init__(self, params: MCPServerStreamableHttpParams, name: str | None = None) -> None:
-        super().__init__()
+    def __init__(
+        self, params: MCPServerStreamableHttpParams, name: str | None = None, tool_prefix: str | None = None
+    ) -> None:
+        super().__init__(tool_prefix)
         self.params = params
         self._name = name or f"streamable_http:{params['url']}"
 
@@ -347,9 +526,11 @@ class MCPServerStreamableHttp(_HttpMCPServer):
         import httpx2
         from mcp.client.streamable_http import streamable_http_client
 
-        timeout = httpx2.Timeout(self.params.get("timeout", 30), read=self.params.get("sse_read_timeout", 300))
-        headers = await _resolve_headers(self.params.get("headers"))
-        async with httpx2.AsyncClient(headers=headers, timeout=timeout) as client:
+        timeout = httpx2.Timeout(
+            self.params.get("timeout", 30),
+            read=self.params.get("sse_read_timeout", DEFAULT_SSE_READ_TIMEOUT),
+        )
+        async with self._http_client(timeout) as client:
             async with streamable_http_client(
                 self.params["url"], http_client=client, terminate_on_close=self.params.get("terminate_on_close", True)
             ) as streams:
@@ -363,8 +544,9 @@ class MCPServerStdio(_SessionMCPServer):
         self,
         params: MCPServerStdioParams,
         name: str | None = None,
+        tool_prefix: str | None = None,
     ) -> None:
-        super().__init__()
+        super().__init__(tool_prefix)
         self.params = params
         self._name = name or f"stdio:{params['command']}"
 

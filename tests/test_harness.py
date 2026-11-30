@@ -367,7 +367,7 @@ def _no_mcp_connection(monkeypatch):
 
 
 def test_mcp_capabilities(tmp_path, monkeypatch, _no_mcp_connection):
-    from gwenflow.tools.mcp import MCPServerSse, MCPServerStdio
+    from gwenflow.tools.mcp import MCPServerSse, MCPServerStdio, MCPServerStreamableHttp
 
     _write(
         tmp_path,
@@ -383,6 +383,23 @@ def test_mcp_capabilities(tmp_path, monkeypatch, _no_mcp_connection):
 
     assert isinstance(docs, MCPServerSse) and docs.params["headers"] == {"Authorization": "Bearer t0k"}
     assert isinstance(files, MCPServerStdio) and files.params["cwd"] == str((tmp_path / "data").resolve())
+
+    _write(
+        tmp_path,
+        "harness.yaml",
+        """
+        capabilities:
+          - MCP: {id: docs, url: https://docs.example.com/mcp, transport: streamable_http,
+                  headers: {Authorization: "Bearer ${DOCS_TOKEN}"}}
+        """,
+    )
+    (docs,) = Agent.from_harness(tmp_path, llm=_connection()).mcp_servers
+    assert isinstance(docs, MCPServerStreamableHttp) and docs.name == "docs"
+    assert docs.params == {"url": "https://docs.example.com/mcp", "headers": {"Authorization": "Bearer t0k"}}
+
+    _write(tmp_path, "harness.yaml", "capabilities:\n  - MCP: {command: npx, transport: streamable_http}\n")
+    with pytest.raises(HarnessError, match="transport"):
+        Agent.from_harness(tmp_path, llm=_connection())
 
     _write(
         tmp_path,

@@ -346,3 +346,17 @@ def test_no_result_is_still_empty():
         """Returns nothing."""
 
     assert Tool(nothing).run() is None
+
+
+def test_to_dict_keeps_metadata_that_cannot_be_copied():
+    seen = []
+    call = ToolCall(id="c1", name="search", arguments='{"query": "x"}')
+    response = Agent(llm=_scripted_llm([_turn(tool_calls=[call]), _turn("done")], seen), tools=[HandleTool()]).run("go")
+
+    as_dict = response.to_dict()
+    completed = next(e for e in as_dict["events"] if e["event_type"] == "tool_completed")
+    assert isinstance(completed["tool_metadata"]["lock"], type(threading.Lock()))
+    assert as_dict["content"] == "done"
+
+    lock = threading.Lock()
+    assert ToolResponse(tool_name="search", metadata={"lock": lock}).to_dict()["metadata"]["lock"] is lock

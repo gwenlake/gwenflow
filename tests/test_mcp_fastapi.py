@@ -93,9 +93,11 @@ def test_concurrent_fastapi_requests_refresh_credentials_for_each_mcp_call(monke
     for user, response in zip(("alice", "bob"), responses, strict=True):
         response.raise_for_status()
         assert sorted(response.json()) == [f"{user}/1", f"{user}/2"]
-        assert issued[user] == 3
-        assert f"Bearer {user}-1" in discovery_tokens
+        # One session for the run, and a token asked for at every HTTP request:
+        # the negotiation, the listing, then each of the two calls.
+        assert issued[user] == 4
+        assert f"Bearer {user}-2" in discovery_tokens
         assert sorted(headers["Authorization"] for label, headers in received if label.startswith(f"{user}/")) == [
-            f"Bearer {user}-2",
             f"Bearer {user}-3",
+            f"Bearer {user}-4",
         ]

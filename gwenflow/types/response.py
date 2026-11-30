@@ -1,5 +1,6 @@
+import copy
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields, is_dataclass
 from datetime import datetime
 from enum import Enum
 from typing import Annotated, Any
@@ -23,6 +24,24 @@ TOOL_METADATA_KEY = "tool_metadata"
 """Key of `Message.extra` holding the metadata of a tool result (see `ToolReturn`)."""
 
 
+def _asdict(value: Any) -> Any:
+    """`dataclasses.asdict`, keeping by reference a value that cannot be copied.
+
+    The metadata of a tool result (`ToolReturn`) is any object the application
+    chose: a handle, a client, a lock.
+    """
+    if is_dataclass(value) and not isinstance(value, type):
+        return {f.name: _asdict(getattr(value, f.name)) for f in fields(value)}
+    if isinstance(value, (list, tuple)):
+        return type(value)(_asdict(item) for item in value)
+    if isinstance(value, dict):
+        return {key: _asdict(item) for key, item in value.items()}
+    try:
+        return copy.deepcopy(value)
+    except Exception:
+        return value
+
+
 @dataclass
 class ToolResponse:
     """The result of executing one tool call from the agent loop.
@@ -43,7 +62,7 @@ class ToolResponse:
     metadata: Any = None
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        return _asdict(self)
 
     def to_message(self) -> Message:
         message = Message(
@@ -336,4 +355,4 @@ class AgentResponse:
     created_at: datetime = field(default_factory=now_utc)
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        return _asdict(self)

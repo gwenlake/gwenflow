@@ -227,6 +227,48 @@ response = agent.run("Summarize the Wikipedia page about Winston Churchill.")
 print(response.content)
 ```
 
+## MCP Servers
+
+An agent takes the tools of [MCP](https://modelcontextprotocol.io) servers next to its own. Three transports: `MCPServerStreamableHttp`, `MCPServerSse` and `MCPServerStdio`.
+
+```python
+from gwenflow import Agent, ChatOpenAI
+from gwenflow.tools import MCPServerStreamableHttp
+
+docs = MCPServerStreamableHttp({"url": "https://mcp.example.com/mcp", "headers": {"Authorization": "Bearer ..."}})
+agent = Agent(llm=ChatOpenAI(model="gpt-5-mini"), mcp_servers=[docs])
+
+response = agent.run("What does the documentation say about refunds?")
+```
+
+The tools are discovered when a run starts, not when the agent is built. Inside an event loop (FastAPI, a notebook), use `await agent.arun(...)` or `agent.arun_stream(...)`; `agent.run()` there raises an error that says so. An async run opens one session per server and keeps it until the run ends: the discovery and every tool call share it, and a stdio server is started once. A synchronous run opens a connection for each operation.
+
+`headers` can be a function, synchronous or async. It is called before every HTTP request, so each tool call carries a fresh token of the current user:
+
+```python
+from contextvars import ContextVar
+
+current_token: ContextVar[str] = ContextVar("current_token")
+
+docs = MCPServerStreamableHttp(
+    {"url": "https://mcp.example.com/mcp", "headers": lambda: {"Authorization": f"Bearer {current_token.get()}"}}
+)
+
+
+@app.post("/chat")
+async def chat(question: str, token: str = Depends(user_token)):
+    current_token.set(token)
+    agent = Agent(llm=ChatOpenAI(model="gpt-5-mini"), mcp_servers=[docs])
+    return (await agent.arun(question)).content
+```
+
+The function runs in the context the run started in, so set the user before `arun`. Nothing is shared between two runs: each has its own session, its own credentials and its own tool list.
+
+- `tool_prefix="docs"` names the tools `docs_<name>`, to tell apart two servers that have a tool of the same name.
+- `read_timeout` (seconds, no limit by default) is the time a server has to answer a tool call, on the three transports.
+- A server that cannot be reached fails the run; the error names it.
+- A function tool can be async too (`Tool(async_function)`); it runs on the caller's event loop.
+
 ## Coding Agent
 
 `CodingAgent` is an `Agent` preset that ships with a sandboxed bundle of file, shell, and web-reader tools (`ReadFile`, `EditFile`, `WriteFile`, `Grep`, `Find`, `Ls`, `Shell`, `LocalFileWrite`, `WebsiteReader`). All file and shell operations are scoped to `base_dir`.
@@ -376,6 +418,7 @@ capabilities:
   - Thinking: {effort: none}       # sets reasoning_effort
   - Skills: {directories: ../shared/skills, include: [distractor-design], mode: inline}
   - MCP: {id: docs, url: https://mcp.example.com/sse, headers: {Authorization: "Bearer ${DOCS_TOKEN}"}}
+  - MCP: {id: crm, url: https://crm.example.com/mcp, transport: streamable_http}   # sse by default
   - WebSearch                      # DuckDuckGoSearchTool; WebFetch: WebsiteReaderTool
   - PubMedTool: {max_results: 5, requires_approval: true}   # any tool of gwenflow.tools
 long_term_memory:                  # the memory the agent writes itself, across conversations
