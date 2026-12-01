@@ -241,7 +241,7 @@ agent = Agent(llm=ChatOpenAI(model="gpt-5-mini"), mcp_servers=[docs])
 response = agent.run("What does the documentation say about refunds?")
 ```
 
-The tools are discovered when a run starts, not when the agent is built. Inside an event loop (FastAPI, a notebook), use `await agent.arun(...)` or `agent.arun_stream(...)`; `agent.run()` there raises an error that says so. An async run opens one session per server and keeps it until the run ends: the discovery and every tool call share it, and a stdio server is started once. A synchronous run opens a connection for each operation.
+The tools are discovered when a run starts, not when the agent is built. Inside an event loop (FastAPI, a notebook), use `await agent.arun(...)` or `agent.arun_stream(...)`; `agent.run()` there raises an error that says so. An async run opens one session per server and keeps it until the run ends: the discovery and every tool call share it, and a stdio server is started once. A synchronous run, and an agent the run delegates to (handoff, sub-agent), open a connection for each operation.
 
 `headers` can be a function, synchronous or async. It is called before every HTTP request, so each tool call carries a fresh token of the current user:
 

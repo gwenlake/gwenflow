@@ -20,7 +20,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   per call. The session lives in a task of its own (`MCPSession`), so a stream its consumer
   dropped closes it cleanly. A session lost mid-run falls back on one connection per call.
   Synchronous runs, and explicit sessions (`async with server:`) whose headers are a function,
-  keep opening one connection per operation.
+  keep opening one connection per operation, as do the agents a run delegates to (handoff,
+  sub-agent), which run in threads with an event loop of their own.
 - `tool_prefix` on the MCP servers names their tools `<prefix>_<name>`; a warning reports tools
   of the same name in an agent's catalog.
 - An MCP server that cannot be reached is named by the error. A failure that has a type of its own

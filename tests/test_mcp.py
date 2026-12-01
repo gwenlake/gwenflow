@@ -815,3 +815,26 @@ def test_lost_session_falls_back_on_a_connection_per_operation(sse_endpoint):
 
     asyncio.run(run())
     assert [event for event, _ in events] == ["connect", "cleanup", "connect", "cleanup"]
+
+
+def test_run_session_is_not_reused_from_another_event_loop(sse_endpoint):
+    """A delegated agent runs in a thread with a loop of its own: it opens its own connection.
+
+    The streams of the run's session belong to the run's loop; used from
+    another loop they never wake up, and the run hangs.
+    """
+    _, events = sse_endpoint
+    server = MCPServerSse({"url": "https://x"})
+
+    async def run():
+        session = await server.open_session()
+        try:
+            with server.bind_session(session):
+                await server.aget_tools()  # the run's loop: through the session
+                in_thread = await asyncio.to_thread(lambda: asyncio.run(server.aget_tools()))
+                assert [tool.name for tool in in_thread] == ["get_weather"]
+        finally:
+            await session.close()
+
+    asyncio.run(run())
+    assert [event for event, _ in events] == ["connect", "connect", "cleanup", "cleanup"]

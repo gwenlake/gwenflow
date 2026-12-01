@@ -288,10 +288,12 @@ class MCPSession:
         self._closing = asyncio.Event()
         self._error: BaseException | None = None
         self._task: asyncio.Task | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
 
     @classmethod
     async def open(cls, server: _SessionMCPServer) -> MCPSession:
         session = cls(server)
+        session._loop = asyncio.get_running_loop()
         session._task = asyncio.create_task(session._own(), name=f"mcp:{server.name}")
         try:
             await session._ready.wait()
@@ -322,6 +324,19 @@ class MCPSession:
     @property
     def alive(self) -> bool:
         return self.bound is not None and self._task is not None and not self._task.done()
+
+    def usable(self) -> bool:
+        """Alive, and reached from its own event loop.
+
+        A delegated agent runs in a thread with an event loop of its own: the
+        streams of this session belong to the loop that opened it, so that
+        agent opens its own connections.
+        """
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        return self.alive and loop is self._loop
 
     async def close(self) -> None:
         if self._task is None or self._task.done():
@@ -414,7 +429,7 @@ class _SessionMCPServer(MCPServer, abc.ABC):
 
     def _run_session(self) -> _BoundSession | None:
         session = self._session.get()
-        return session.bound if session is not None and session.alive else None
+        return session.bound if session is not None and session.usable() else None
 
     def _client(self) -> AbstractAsyncContextManager[_BoundSession]:
         """The connection of a discovery or of a discovered tool's call.
