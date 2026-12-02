@@ -29,11 +29,14 @@ if TYPE_CHECKING:
     from gwenflow.tools.duckduckgo import DuckDuckGoNewsTool, DuckDuckGoSearchTool
     from gwenflow.tools.local_file_system import LocalFileReadTool, LocalFileWriteTool
     from gwenflow.tools.mcp import (
+        MCPElicitation,
         MCPServer,
         MCPServerSse,
         MCPServerSseParams,
         MCPServerStdio,
         MCPServerStdioParams,
+        MCPServerStreamableHttp,
+        MCPServerStreamableHttpParams,
     )
     from gwenflow.tools.pdf import PDFReaderTool
     from gwenflow.tools.pubmed import PubMedTool
@@ -61,10 +64,13 @@ _LAZY_TOOLS = {
     "LocalFileWriteTool": "gwenflow.tools.local_file_system",
     "LsTool": "gwenflow.tools.coding",
     "MCPServer": "gwenflow.tools.mcp",
+    "MCPElicitation": "gwenflow.tools.mcp",
     "MCPServerSse": "gwenflow.tools.mcp",
     "MCPServerSseParams": "gwenflow.tools.mcp",
     "MCPServerStdio": "gwenflow.tools.mcp",
     "MCPServerStdioParams": "gwenflow.tools.mcp",
+    "MCPServerStreamableHttp": "gwenflow.tools.mcp",
+    "MCPServerStreamableHttpParams": "gwenflow.tools.mcp",
     "PDFReaderTool": "gwenflow.tools.pdf",
     "PubMedTool": "gwenflow.tools.pubmed",
     "PythonCodeTool": "gwenflow.tools.python",
@@ -122,8 +128,11 @@ __all__ = [
     "YahooFinanceScreen",
     "TavilyWebSearchTool",
     "MCPServer",
+    "MCPElicitation",
     "MCPServerSse",
     "MCPServerSseParams",
     "MCPServerStdio",
     "MCPServerStdioParams",
+    "MCPServerStreamableHttp",
+    "MCPServerStreamableHttpParams",
 ]

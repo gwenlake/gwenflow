@@ -9,6 +9,7 @@ import threading
 import time
 import warnings
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import (
@@ -98,6 +99,30 @@ _CURRENT_TOOL_CALL_ID: contextvars.ContextVar[Optional[str]] = contextvars.Conte
     "gwenflow_current_tool_call_id", default=None
 )
 
+
+def _warn_same_name_tools(tools: List[BaseTool]) -> None:
+    names = [tool.name for tool in tools]
+    twice = sorted({name for name in names if names.count(name) > 1})
+    if twice:
+        logger.warning(
+            f"Several tools are named {twice}: the last one of each name is the one called. "
+            "Give an MCP server a `tool_prefix` to tell its tools apart."
+        )
+
+
+def _in_event_loop() -> bool:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
+
+
+# One tool catalog per run, shared with that run's worker threads.
+_RUN_TOOLS: contextvars.ContextVar[Optional[tuple["Agent", List[BaseTool]]]] = contextvars.ContextVar(
+    "gwenflow_run_tools", default=None
+)
+
 FINAL_RESULT_TOOL = "final_result"
 READ_TOOL_OUTPUT = "read_tool_output"
 MAX_STORED_TOOL_OUTPUTS = 50
@@ -167,6 +192,11 @@ shorten its arguments, a second cut means the limit is too low for the task."""
 CUT_SHORT_TOOL_CALL = (
     "The call to `{name}` was cut off by the output token limit before its arguments were complete, "
     "so it was not run. Make the call again with shorter arguments, or split the work into several calls."
+)
+
+FILTERED_TOOL_CALL = (
+    "The call to `{name}` was stopped by the provider's content filter before its arguments were complete, "
+    "so it was not run."
 )
 
 
@@ -434,7 +464,7 @@ class Agent:
             self._spawn_tools = self._build_spawn_tools()
             self.tools = list(self.tools) + self._spawn_tools
         if self.tools or self.mcp_servers:
-            self.llm.tools = self._llm_tools()
+            self.llm.tools = self._llm_tools(self.tools)
             self.llm.tool_choice = self.tool_choice
         else:
             self.llm.tools = None
@@ -523,6 +553,12 @@ class Agent:
                 f"[{kind} failed] The '{agent_name}' agent needs the user's "
                 f"approval to run {tools}, which a delegated task cannot ask for."
             )
+        if response.finish_reason in CUT_SHORT_REASONS and not response.content and response.parsed is None:
+            cause = "output token limit" if response.finish_reason == FINISH_LENGTH else "provider's content filter"
+            tracer.mark_error(
+                message=f"{agent_name} was stopped by the {cause}", error_type=f"delegation_{response.finish_reason}"
+            )
+            return f"[{kind} failed] The '{agent_name}' agent was stopped by the {cause} without a final answer."
         if isinstance(response.parsed, BaseModel):
             return response.parsed.model_dump_json()
         if isinstance(response.parsed, (dict, list)):
@@ -549,14 +585,16 @@ class Agent:
             return self._spawn_subagent(description, prompt, tools or [], skills or [], model, output_schema)
 
         tool = Tool(spawn_agent, name=SPAWN_AGENT_TOOL, max_retries=1)
-        self._describe_spawn_tool(tool)
+        self._describe_spawn_tool(tool, self.tools)
         return [tool]
 
-    def _describe_spawn_tool(self, tool: BaseTool) -> None:
+    def _describe_spawn_tool(self, tool: BaseTool, tools: Optional[List[BaseTool]] = None) -> None:
         with_model = self.subagent_llm is not None
         skill_names = list(dict.fromkeys(s.name for s in self.skills))
         tool.description = spawn_agent_description(with_model, with_skills=bool(skill_names))
-        tool.parameters = spawn_agent_parameters([t.name for t in self._delegable_tools()], skill_names, with_model)
+        tool.parameters = spawn_agent_parameters(
+            [t.name for t in self._delegable_tools(tools)], skill_names, with_model
+        )
 
     def _spawn_subagent(
         self,
@@ -777,14 +815,16 @@ class Agent:
             pricing=self.pricing,
         )
 
-    def _delegable_tools(self) -> List[BaseTool]:
+    def _delegable_tools(self, tools: Optional[List[BaseTool]] = None) -> List[BaseTool]:
         excluded = {SPAWN_AGENT_TOOL, READ_TOOL_OUTPUT}
         if self.skills:
             excluded |= {t.name for t in SkillsToolset(self.skills).get_tools()}
         if self.memory:
             excluded |= {t.name for t in self.memory.get_tools()}
         delegation_ids = {id(t) for t in self._handoff_tools + self._spawn_tools}
-        return [t for t in self.get_all_tools() if t.name not in excluded and id(t) not in delegation_ids]
+        if tools is None:
+            tools = self.get_all_tools()
+        return [t for t in tools if t.name not in excluded and id(t) not in delegation_ids]
 
     def _skill_script_tools(self) -> List[BaseTool]:
         """Tools defined in the skills' `scripts/` files, deduplicated by name.
@@ -834,7 +874,9 @@ class Agent:
             worker._subagent_events = None
             worker._spawn_tools = worker._build_spawn_tools() if self.subagents else []
             worker.tools = worker.tools + worker._spawn_tools
-            worker.llm.tools = worker.get_all_tools()
+            worker.llm.tools = list(worker.tools)
+        if self.mcp_servers:
+            worker.llm.tools = worker._llm_tools(worker.tools)
         return worker
 
     def _fresh_history(self) -> ChatMemoryBuffer:
@@ -899,7 +941,7 @@ class Agent:
 
         def register(func: Callable) -> Callable:
             self.tools = list(self.tools) + [Tool(func, requires_approval=requires_approval)]
-            self.llm.tools = self._llm_tools()
+            self.llm.tools = self._llm_tools(self.tools)
             self.llm.tool_choice = self.tool_choice
             return func
 
@@ -978,18 +1020,20 @@ class Agent:
             schema = dict(self.response_model)
         return FinalResultTool(parameters=schema)
 
-    def _llm_tools(self) -> List[BaseTool]:
+    def _llm_tools(self, tools: Optional[List[BaseTool]] = None) -> List[BaseTool]:
         """Tools to put on the wire.
 
         The agent's own tools, plus `final_result` when a `response_model`
-        has to coexist with them (see `FinalResultTool`).
+        has to coexist with them (see `FinalResultTool`). Without `tools`,
+        the whole catalog is used, MCP tools included.
         """
-        tools = self.get_all_tools()
+        if tools is None:
+            tools = self.get_all_tools()
         if tools and self.response_model is not None:
             tools = tools + [self._final_result_tool()]
         return tools
 
-    def _answer_from_tool_calls(self, tool_calls: List[ToolCall]) -> Optional[str]:
+    def _answer_from_tool_calls(self, tool_calls: List[ToolCall], cut_short: Optional[str] = None) -> Optional[str]:
         """Return the final JSON answer when the turn's tool call *is* the answer.
 
         Two cases qualify, both only with a `response_model`:
@@ -1004,14 +1048,18 @@ class Agent:
         arguments return None so that `run_tool` can feed the validation
         error back to the model as the tool result.
 
+        A call the turn's end cut (`cut_short`, see `_cut_tool_calls`) is never
+        the answer, even when what was written of it validates.
+
         Returns the canonical JSON text to record as the assistant's final
         content, or None when the turn is a normal tool turn.
         """
         if self.response_model is None or not tool_calls:
             return None
         known = {t.name for t in self.get_all_tools()}
+        cut_ids = {id(t) for t in _cut_tool_calls(tool_calls)} if cut_short else set()
         for tool_call in tool_calls:
-            if tool_call.name in known:
+            if tool_call.name in known or id(tool_call) in cut_ids:
                 continue
             args = self._parse_tool_args(tool_call)
             if "raw" in args and len(args) == 1:
@@ -1029,7 +1077,7 @@ class Agent:
             return json.dumps(parsed)
         return None
 
-    def _absorb_answer_tool_call(self, response: ModelResponse) -> bool:
+    def _absorb_answer_tool_call(self, response: ModelResponse, cut_short: Optional[str] = None) -> bool:
         """Rewrite in place a response whose tool call is really the final answer.
 
         See `_answer_from_tool_calls`. The tool calls are replaced by a text
@@ -1037,7 +1085,7 @@ class Agent:
         orphan tool call waiting for a tool result) and the normal
         validation path runs. Returns whether the response was rewritten.
         """
-        answer = self._answer_from_tool_calls(response.tool_calls)
+        answer = self._answer_from_tool_calls(response.tool_calls, cut_short)
         if answer is None:
             return False
         response.parts = [p for p in response.parts if not isinstance(p, ToolCall)] + [TextContent(content=answer)]
@@ -1334,12 +1382,91 @@ class Agent:
 
     def get_all_tools(self) -> list[BaseTool]:
         """All agent tools, including MCP tools and function tools."""
+        current = _RUN_TOOLS.get()
+        if current is not None and current[0] is self:
+            return list(current[1])
+        tools = list(self.tools)
+        if in_sandbox():
+            return tools
+        if any(hasattr(server, "aget_tools") for server in self.mcp_servers) and _in_event_loop():
+            # `server.get_tools()` would say to await the server: the caller holds an agent.
+            raise RuntimeError(
+                "An event loop is running: an agent with MCP servers runs with "
+                "`await agent.arun(...)` or `agent.arun_stream(...)`."
+            )
+        for server in self.mcp_servers:
+            tools += server.get_tools()
+        _warn_same_name_tools(tools)
+        return tools
+
+    async def aget_all_tools(self) -> list[BaseTool]:
+        """Discover MCP tools on the caller's event loop."""
+        current = _RUN_TOOLS.get()
+        if current is not None and current[0] is self:
+            return list(current[1])
         tools = list(self.tools)
         if in_sandbox():
             return tools
         for server in self.mcp_servers:
-            tools += server.get_tools()
+            discover = getattr(server, "aget_tools", None)
+            if discover is None:
+                tools.extend(await asyncio.to_thread(server.get_tools))
+            else:
+                tools.extend(await discover())
+        _warn_same_name_tools(tools)
         return tools
+
+    async def _open_mcp_sessions(self) -> List[tuple[Any, Any]]:
+        """One session per MCP server for an async run: its discovery and its tool calls share it.
+
+        Without it every operation opens its own connection (a handshake and a
+        listing per tool call, a new process for a stdio server). A server
+        that cannot be reached fails the run, with an error that names it.
+        """
+        sessions: List[tuple[Any, Any]] = []
+        if in_sandbox():
+            return sessions
+        try:
+            for server in self.mcp_servers:
+                open_session = getattr(server, "open_session", None)
+                if open_session is not None:
+                    sessions.append((server, await open_session()))
+        except BaseException:
+            await self._close_mcp_sessions(sessions)
+            raise
+        return sessions
+
+    @staticmethod
+    async def _close_mcp_sessions(sessions: List[tuple[Any, Any]]) -> None:
+        await asyncio.gather(*(session.close() for _, session in sessions), return_exceptions=True)
+
+    @staticmethod
+    @contextmanager
+    def _mcp_sessions_bound(sessions: List[tuple[Any, Any]]) -> Iterator[None]:
+        with ExitStack() as stack:
+            for server, session in sessions:
+                stack.enter_context(server.bind_session(session))
+            yield
+
+    def _run_tool_scope(self, tools: Optional[list[BaseTool]], sessions: Optional[List[tuple[Any, Any]]] = None):
+        """Bind one catalog, and the run's MCP sessions, while the run executes or advances a stream."""
+        if tools is None:
+            return nullcontext
+        llm_tools = self._llm_tools(tools)
+
+        @contextmanager
+        def scope():
+            previous = self.llm.tools
+            token = _RUN_TOOLS.set((self, tools))
+            try:
+                self.llm.tools = llm_tools
+                with self._mcp_sessions_bound(sessions or []):
+                    yield
+            finally:
+                self.llm.tools = previous
+                _RUN_TOOLS.reset(token)
+
+        return scope
 
     def _calibrate_history(self, window: List[Message], usage: Any) -> None:
         """Anchor the memory buffer on the provider's reported usage.
@@ -1399,21 +1526,40 @@ class Agent:
             f"Read the rest with {READ_TOOL_OUTPUT}(ref='{ref}', offset={len(head)}).]"
         )
 
-    @tracer.tool(name="Tool Call")
-    def run_tool(self, tool_call: ToolCall) -> Message:
-        tool_execution = ToolResponse(
-            tool_call_id=tool_call.id,
-            tool_name=tool_call.name,
-        )
+    @contextmanager
+    def _tool_execution(self, tool_call: ToolCall) -> Iterator[ToolResponse]:
+        """The response of one tool call; a failure becomes the text the model reads."""
+        response = ToolResponse(tool_call_id=tool_call.id, tool_name=tool_call.name)
+        token = _CURRENT_TOOL_CALL_ID.set(tool_call.id)
+        try:
+            yield response
+        except _SubagentPausedError:
+            pass
+        except Exception as e:
+            if in_workflow() and not isinstance(e, ActivityError):
+                raise  # a bug in workflow code must fail the task, not be shown to the model
+            logger.error(f"Error executing tool '{tool_call.name}': {e}")
+            cause = None
+            if in_workflow():
+                cause = getattr(e, "cause", None)
+            else:
+                tracer.mark_error(e)
+            response.content = f"Error executing tool '{tool_call.name}': {cause or e}"
+        finally:
+            _CURRENT_TOOL_CALL_ID.reset(token)
 
-        tool_map = {tool.name: tool for tool in self.get_all_tools()}
+    def _resolve_tool_call(
+        self, tool_call: ToolCall, tool_execution: ToolResponse, tools: list[BaseTool]
+    ) -> Optional[BaseTool]:
+        """The tool to execute, or None when the response is already settled (error, skill)."""
+        tool_map = {tool.name: tool for tool in tools}
 
         if tool_call.name == FINAL_RESULT_TOOL and self.response_model is not None:
             _, _, error_msg = self._validate_final_response(self._parse_tool_args(tool_call))
             logger.warning(f"final_result arguments failed validation: {error_msg}")
             tool_execution.content = error_msg or "Invalid final_result arguments"
             tracer.mark_error(message=tool_execution.content, error_type="invalid_final_result")
-            return tool_execution.to_message()
+            return None
 
         if tool_call.name not in tool_map.keys():
             logger.error(f"Tool {tool_call.name} does not exist")
@@ -1421,7 +1567,7 @@ class Agent:
             tool_execution.content = f"Tool {tool_call.name} does not exist"
             if self.response_model is not None:
                 tool_execution.content += f". To give your final answer, call the `{FINAL_RESULT_TOOL}` tool."
-            return tool_execution.to_message()
+            return None
 
         if self.skills and tool_call.name == "load_skill":
             try:
@@ -1431,62 +1577,41 @@ class Agent:
                 skill = next((s for s in self.skills if s.name == skill_name), None)
                 if skill:
                     tool_execution.content = skill.to_prompt()
-                    return tool_execution.to_message()
+                    return None
             except Exception as e:
                 logger.error(f"Error loading skill '{tool_call.name}': {e}")
 
-        try:
-            tool = tool_map[tool_call.name]
-            arguments = tool_call.arguments
-            if not isinstance(arguments, dict):
-                arguments = json.loads(arguments) if arguments and arguments.strip() else {}
-            logger.info(f"[Tool Call] '{tool_call.name}'({arguments})")
-            token = _CURRENT_TOOL_CALL_ID.set(tool_call.id)
-            try:
-                result = tool.run(**arguments)
-            finally:
-                _CURRENT_TOOL_CALL_ID.reset(token)
-        except _SubagentPausedError:
-            return None
-        except Exception as e:
-            logger.error(f"Error executing tool '{tool_call.name}': {e}")
-            tracer.mark_error(e)
-            tool_execution.content = f"Error executing tool '{tool_call.name}': {e}"
-            return tool_execution.to_message()
+        arguments = tool_call.arguments
+        if not isinstance(arguments, dict):
+            arguments = json.loads(arguments) if arguments and arguments.strip() else {}
+        tool_execution.tool_args = arguments
+        logger.info(f"[Tool Call] '{tool_call.name}'({arguments})")
+        return tool_map[tool_call.name]
 
+    def _set_tool_result(self, tool_execution: ToolResponse, tool: BaseTool, result: Any) -> None:
         if isinstance(result, ToolReturn):
             tool_execution.metadata = result.metadata
             result = result.return_value
-        if result is None:
-            tool_execution.content = ""
-        elif isinstance(result, str):
-            tool_execution.content = result
-        else:
-            tool_execution.content = str(result)
-        tool_execution.content = self._set_aside_long_output(tool_call.name, tool_execution.content)
-        return tool_execution.to_message()
+        tool_execution.content = self._set_aside_long_output(tool.name, "" if result is None else str(result))
 
-    async def arun_tool(self, tool_call: ToolCall) -> Message:
-        """Async twin of `run_tool` for tools whose `arun` does the work (durable proxies)."""
-        tool_execution = ToolResponse(tool_call_id=tool_call.id, tool_name=tool_call.name)
-        tool_map = {tool.name: tool for tool in self.get_all_tools()}
-        if tool_call.name == FINAL_RESULT_TOOL and self.response_model is not None:
-            return self.run_tool(tool_call)  # pure validation, no I/O
-        if tool_call.name not in tool_map:
-            return self.run_tool(tool_call)  # error message, no I/O
-        try:
-            result = await tool_map[tool_call.name].arun(**self._parse_tool_args(tool_call))
-        except Exception as e:
-            if in_workflow() and not isinstance(e, ActivityError):
-                raise  # a bug in workflow code must fail the task, not be shown to the model
-            logger.error(f"Error executing tool '{tool_call.name}': {e}")
-            tool_execution.content = f"Error executing tool '{tool_call.name}': {getattr(e, 'cause', None) or e}"
-            return tool_execution.to_message()
-        if isinstance(result, ToolReturn):
-            tool_execution.metadata = result.metadata
-            result = result.return_value
-        tool_execution.content = self._set_aside_long_output(tool_call.name, result or "")
-        return tool_execution.to_message()
+    @tracer.tool(name="Tool Call")
+    def run_tool(self, tool_call: ToolCall) -> Optional[Message]:
+        tools = self.get_all_tools()
+        with self._tool_execution(tool_call) as response:
+            tool = self._resolve_tool_call(tool_call, response, tools)
+            if tool is not None:
+                self._set_tool_result(response, tool, tool.run(**response.tool_args))
+        return response.to_message() if response.content is not None else None
+
+    @tracer.tool(name="Tool Call")
+    async def arun_tool(self, tool_call: ToolCall) -> Optional[Message]:
+        """Async twin of `run_tool`: an async tool (MCP, durable proxy) runs on the caller's event loop."""
+        tools = await self.aget_all_tools()
+        with self._tool_execution(tool_call) as response:
+            tool = self._resolve_tool_call(tool_call, response, tools)
+            if tool is not None:
+                self._set_tool_result(response, tool, await tool.arun(**response.tool_args))
+        return response.to_message() if response.content is not None else None
 
     def execute_tool_calls(self, tool_calls: List[ToolCall]) -> List[Message]:
         delegation_names = {t.name for t in self._handoff_tools + self._spawn_tools}
@@ -1506,17 +1631,8 @@ class Agent:
         return results
 
     async def aexecute_tool_calls(self, tool_calls: List[ToolCall]) -> List[Message]:
-        if in_workflow():
-            # No threads in workflow code: the calls are awaited, each one an activity.
-            results = await asyncio.gather(*(self.arun_tool(tool_call) for tool_call in tool_calls))
-            return [result for result in results if result]
-        tasks = []
-        for tool_call in tool_calls:
-            task = asyncio.create_task(asyncio.to_thread(self.run_tool, tool_call))
-            tasks.append(task)
-
-        results = await asyncio.gather(*tasks)
-
+        # Async tools run on this loop, synchronous ones in threads (see `BaseTool.arun`).
+        results = await asyncio.gather(*(self.arun_tool(tool_call) for tool_call in tool_calls))
         return [result for result in results if result]
 
     def _pending_tool_calls(self) -> List[ToolCall]:
@@ -1562,18 +1678,20 @@ class Agent:
     def _settle_cut_short_calls(
         self, tool_calls: List[ToolCall], cut_short: Optional[str], agent_response: AgentResponse
     ) -> tuple[List[ToolCall], List[AgentResponseEvent]]:
-        """Answer, without running them, the tool calls the output token limit cut.
+        """Answer, without running them, the tool calls the end of the turn cut.
 
-        See `_cut_tool_calls`: the model is told the call was cut and can make
-        it again with shorter arguments. Returns the other calls and the events
-        of the answered ones (already in `agent_response`).
+        The output token limit or the content filter stopped the turn: see
+        `_cut_tool_calls`. The model is told the call was cut and, for the
+        limit, that it can make it again with shorter arguments. Returns the
+        other calls and the events of the answered ones (already in `agent_response`).
         """
-        if cut_short != FINISH_LENGTH:
+        if cut_short not in CUT_SHORT_REASONS:
             return tool_calls, []
         cut = _cut_tool_calls(tool_calls)
         if not cut:
             return tool_calls, []
-        logger.warning(f"Tool call(s) cut by the output token limit: {[t.name for t in cut]}")
+        logger.warning(f"Tool call(s) cut short ({cut_short}): {[t.name for t in cut]}")
+        notice = CUT_SHORT_TOOL_CALL if cut_short == FINISH_LENGTH else FILTERED_TOOL_CALL
         cut_ids = {id(t) for t in cut}
         turn = next((m for m in reversed(self.history.messages) if m.role == "assistant" and m.tool_calls), None)
         if turn is not None and len(turn.tool_calls) == len(tool_calls):
@@ -1585,7 +1703,7 @@ class Agent:
                 tool_call_id=t.id,
                 tool_name=t.name,
                 tool_call_error=True,
-                content=CUT_SHORT_TOOL_CALL.format(name=t.name),
+                content=notice.format(name=t.name),
             ).to_message()
             for t in cut
         ]
@@ -1662,9 +1780,10 @@ class Agent:
         """The calls of the latest assistant turn that made some."""
         for message in reversed(self.history.messages):
             if message.role == "assistant" and message.tool_calls:
+                functions = [(call, call.get("function") or {}) for call in message.tool_calls]
                 return [
-                    ToolCall(id=call["id"], name=call["function"]["name"], arguments=call["function"]["arguments"])
-                    for call in message.tool_calls
+                    ToolCall(id=call.get("id"), name=function.get("name") or "", arguments=function.get("arguments"))
+                    for call, function in functions
                 ]
         return []
 
@@ -1680,6 +1799,8 @@ class Agent:
         the calls are read from the history. Calls that share an id (a provider
         that sends none) are matched in order.
         """
+        if not tool_messages:
+            return
         calls: Dict[str, List[ToolCall]] = {}
         for tool_call in self._latest_tool_calls() if tool_calls is None else tool_calls:
             calls.setdefault(str(tool_call.id), []).append(tool_call)
@@ -1787,8 +1908,8 @@ class Agent:
         if paused:
             return "approval_required"
         if cut_off:
-            # The model kept writing tool calls longer than its output token limit.
-            return FINISH_LENGTH
+            # The model kept writing tool calls that the limit (or the filter) cut.
+            return cut_short or FINISH_LENGTH
         return "interrupted" if self._stop_requested.is_set() else "max_turns"
 
     async def _arun_tool_round(
@@ -1879,7 +2000,18 @@ class Agent:
                 "Inside a workflow, use `await agent.arun(...)`: synchronous and streaming runs are not durable."
             )
         messages, task = self._run_input(input)
+        tools = self.get_all_tools() if self.mcp_servers else None
+        scope = self._run_tool_scope(tools)
+        with scope():
+            return self._run(messages, task, context, approvals)
 
+    def _run(
+        self,
+        messages: List[Message],
+        task: Any,
+        context: Optional[Union[str, Dict[str, str]]],
+        approvals: Optional[ToolApprovals],
+    ) -> AgentResponse:
         # init agent response
         agent_response = AgentResponse(agent_id=self.id)
         agent_response.events.append(
@@ -1936,7 +2068,7 @@ class Agent:
             # call llm and tool
             response = self.llm.invoke(input=messages_for_model)
             cut_short = response.finish_reason if response.finish_reason in CUT_SHORT_REASONS else None
-            if self._absorb_answer_tool_call(response):
+            if self._absorb_answer_tool_call(response, cut_short):
                 cut_short = None  # the answer is whole: the limit cut another call of the turn
 
             # usage
@@ -2014,9 +2146,7 @@ class Agent:
 
             if cut_turns >= MAX_CUT_SHORT_TOOL_TURNS:
                 cut_off = True
-                logger.warning(
-                    f"Agent stopped: its tool calls were cut by the output token limit {cut_turns} turns in a row."
-                )
+                logger.warning(f"Agent stopped: its tool calls were cut short {cut_turns} turns in a row.")
                 break
 
         paused = bool(agent_response.pending_approvals)
@@ -2057,7 +2187,23 @@ class Agent:
                 return await self.durability.workflow_agent(self).arun(input, context=context, approvals=approvals)
             await self.durability.before_run(self, input)
         messages, task = self._run_input(input)
+        sessions = await self._open_mcp_sessions() if self.mcp_servers else []
+        try:
+            with self._mcp_sessions_bound(sessions):
+                tools = await self.aget_all_tools() if self.mcp_servers else None
+            scope = self._run_tool_scope(tools, sessions)
+            with scope():
+                return await self._arun(messages, task, context, approvals)
+        finally:
+            await self._close_mcp_sessions(sessions)
 
+    async def _arun(
+        self,
+        messages: List[Message],
+        task: Any,
+        context: Optional[Union[str, Dict[str, str]]],
+        approvals: Optional[ToolApprovals],
+    ) -> AgentResponse:
         agent_response = AgentResponse(agent_id=self.id)
         agent_response.events.append(
             AgentEventStarted(
@@ -2110,7 +2256,7 @@ class Agent:
 
             response = await self.llm.ainvoke(input=messages_for_model)
             cut_short = response.finish_reason if response.finish_reason in CUT_SHORT_REASONS else None
-            if self._absorb_answer_tool_call(response):
+            if self._absorb_answer_tool_call(response, cut_short):
                 cut_short = None  # the answer is whole: the limit cut another call of the turn
 
             # usage
@@ -2185,9 +2331,7 @@ class Agent:
 
             if cut_turns >= MAX_CUT_SHORT_TOOL_TURNS:
                 cut_off = True
-                logger.warning(
-                    f"Agent stopped: its tool calls were cut by the output token limit {cut_turns} turns in a row."
-                )
+                logger.warning(f"Agent stopped: its tool calls were cut short {cut_turns} turns in a row.")
                 break
 
         paused = bool(agent_response.pending_approvals)
@@ -2224,9 +2368,18 @@ class Agent:
                 "Inside a workflow, use `await agent.arun(...)`: synchronous and streaming runs are not durable."
             )
         agent_response = AgentResponse(agent_id=self.id)
-        events = self._run_stream(agent_response, input, context, approvals)
+        messages, task = self._run_input(input)
+        tools = self.get_all_tools() if self.mcp_servers else None
+        scope = self._run_tool_scope(tools)
+        events = self._run_stream(agent_response, messages, task, context, approvals)
         try:
-            yield from events
+            # The catalog is bound only while the stream advances, never across a yield.
+            while True:
+                with scope():
+                    event = next(events, None)
+                if event is None:
+                    break
+                yield event
         except GeneratorExit:
             self._interrupt_run(agent_response)
             raise
@@ -2236,12 +2389,11 @@ class Agent:
     def _run_stream(
         self,
         agent_response: AgentResponse,
-        input: Union[str, List[Message], List[Dict[str, str]], None],
+        messages: List[Message],
+        task: Any,
         context: Optional[Union[str, Dict[str, str]]],
         approvals: Optional[ToolApprovals],
     ) -> Iterator[AgentResponse]:
-        messages, task = self._run_input(input)
-
         event = AgentEventStarted(
             agent_id=self.id,
             run_id=agent_response.run_id,
@@ -2327,7 +2479,7 @@ class Agent:
 
             agent_response.usage.add(turn_usage)
 
-            answer = self._answer_from_tool_calls(final_tool_calls)
+            answer = self._answer_from_tool_calls(final_tool_calls, cut_short)
             if answer is not None:
                 cut_short = None  # the answer is whole: the limit cut another call of the turn
                 full_content, final_tool_calls = answer, []
@@ -2384,9 +2536,7 @@ class Agent:
 
             if cut_turns >= MAX_CUT_SHORT_TOOL_TURNS:
                 cut_off = True
-                logger.warning(
-                    f"Agent stopped: its tool calls were cut by the output token limit {cut_turns} turns in a row."
-                )
+                logger.warning(f"Agent stopped: its tool calls were cut short {cut_turns} turns in a row.")
                 break
 
         paused = bool(agent_response.pending_approvals)
@@ -2421,25 +2571,38 @@ class Agent:
                 "Inside a workflow, use `await agent.arun(...)`: synchronous and streaming runs are not durable."
             )
         agent_response = AgentResponse(agent_id=self.id)
-        events = self._arun_stream(agent_response, input, context, approvals)
+        messages, task = self._run_input(input)
+        sessions = await self._open_mcp_sessions() if self.mcp_servers else []
+        events = None
         try:
-            async for event in events:
+            # The sessions live in tasks of their own: closing them here is safe even
+            # when a dropped stream is finalized by another task than its consumer's.
+            with self._mcp_sessions_bound(sessions):
+                tools = await self.aget_all_tools() if self.mcp_servers else None
+            scope = self._run_tool_scope(tools, sessions)
+            events = self._arun_stream(agent_response, messages, task, context, approvals)
+            while True:
+                with scope():
+                    event = await anext(events, None)
+                if event is None:
+                    break
                 yield event
         except (GeneratorExit, asyncio.CancelledError):
             self._interrupt_run(agent_response)
             raise
         finally:
-            await events.aclose()
+            if events is not None:
+                await events.aclose()
+            await self._close_mcp_sessions(sessions)
 
     async def _arun_stream(
         self,
         agent_response: AgentResponse,
-        input: Union[str, List[Message], List[Dict[str, str]], None],
+        messages: List[Message],
+        task: Any,
         context: Optional[Union[str, Dict[str, str]]],
         approvals: Optional[ToolApprovals],
     ) -> AsyncIterator[AgentResponse]:
-        messages, task = self._run_input(input)
-
         event = AgentEventStarted(
             agent_id=self.id,
             run_id=agent_response.run_id,
@@ -2526,7 +2689,7 @@ class Agent:
 
             agent_response.usage.add(turn_usage)
 
-            answer = self._answer_from_tool_calls(final_tool_calls)
+            answer = self._answer_from_tool_calls(final_tool_calls, cut_short)
             if answer is not None:
                 cut_short = None  # the answer is whole: the limit cut another call of the turn
                 full_content, final_tool_calls = answer, []
@@ -2586,9 +2749,7 @@ class Agent:
 
             if cut_turns >= MAX_CUT_SHORT_TOOL_TURNS:
                 cut_off = True
-                logger.warning(
-                    f"Agent stopped: its tool calls were cut by the output token limit {cut_turns} turns in a row."
-                )
+                logger.warning(f"Agent stopped: its tool calls were cut short {cut_turns} turns in a row.")
                 break
 
         paused = bool(agent_response.pending_approvals)

@@ -8,6 +8,50 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `MCPServerStreamableHttp` (and `MCPServerStreamableHttpParams`): MCP servers over the Streamable
+  HTTP transport, next to `MCPServerSse` and `MCPServerStdio`. In a harness, `- MCP: {url: ...,
+  transport: streamable_http}` (or `http`); `sse` stays the default.
+- The `headers` of an HTTP MCP server can be a function, synchronous or async. It is called before
+  every HTTP request, in the context the run started in, so each tool call carries a fresh token
+  of the current user.
+- An async run (`arun`, `arun_stream`) opens one session per MCP server and keeps it until the run
+  ends: the discovery and the tool calls share it (4 requests instead of 8 for a run with two
+  calls on a Streamable HTTP server), and a stdio server is started once per run instead of once
+  per call. The session lives in a task of its own (`MCPSession`), so a stream its consumer
+  dropped closes it cleanly. A session lost mid-run falls back on one connection per call.
+  Synchronous runs, and explicit sessions (`async with server:`) whose headers are a function,
+  keep opening one connection per operation, as do the agents a run delegates to (handoff,
+  sub-agent), which run in threads with an event loop of their own.
+- Elicitation: `elicitation` on the three MCP servers takes the function (synchronous or async)
+  that answers what a server asks the user in the middle of a tool call, an `MCPElicitation`
+  with the message and the form's schema, or the page to open. A dict answers the form, `True`
+  accepts, `False` declines, `None` cancels. Both shapes of the protocol are served: the request
+  sent during the call (up to 2025-11-25) and the `InputRequiredResult` answered before the call
+  is sent again (2026-07-28). Without it such a call fails, as before.
+- `tool_prefix` on the MCP servers names their tools `<prefix>_<name>`; a warning reports tools
+  of the same name in an agent's catalog.
+- An MCP server that cannot be reached is named by the error. A failure that has a type of its own
+  (`ConnectError`, `FileNotFoundError`) keeps it and gets a note; where the SDK only raised
+  `ExceptionGroup: unhandled errors in a TaskGroup` (Streamable HTTP, a stdio command that exits
+  at once, credentials the authorization server refuses), an `MCPConnectionError` gives the server
+  and the cause.
+- `auth` on the HTTP MCP servers (`MCPServerStreamableHttp`, `MCPServerSse`): an `httpx2.Auth`,
+  such as the OAuth providers of the MCP SDK (`OAuthClientProvider`,
+  `ClientCredentialsOAuthProvider`). The provider gets its token and renews it when the server
+  answers 401, also in the middle of a run. Headers given as a function are sent to the MCP
+  server only, not to the authorization server.
+- An HTTP status the server answered is reported. A Streamable HTTP server that refuses the
+  connection raises `MCPConnectionError` with the server and the status (`HTTP 401 Unauthorized`,
+  `HTTP 404 Not Found` for a wrong URL) where the SDK raised an `ExceptionGroup` around
+  `Server returned an error response` or `Not Found`. A tool call refused during a run keeps its
+  `MCPError`, and its message ends with the status, which the model reads in the tool result.
+- `read_timeout` on the three MCP servers: the seconds a server has to answer a tool call, so
+  that a stdio server that hangs does not block a run forever. No limit by default, as before.
+- Async tools: `Tool(async_function)` and `BaseTool._arun`. `arun` and `arun_stream` await them
+  on the caller's event loop; `run` drives them with `asyncio.run`, and a durable agent runs them
+  inside its `call_tool` activity.
+- `MCPServer.aget_tools()` and `Agent.aget_all_tools()`: discovery on the caller's event loop.
+- README section "MCP Servers".
 - `finish_reason="length"` and `"content_filter"`: a run whose final answer was cut short by
   the model's output token limit or by the provider's content filter ends with that reason
   instead of `"stop"`, and `content` keeps what was produced. Every client reports it on the
@@ -70,6 +114,29 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- An agent discovers the tools of its MCP servers when a run starts, on the caller's event loop,
+  instead of when it is built: building an agent no longer connects to the servers, and `arun` /
+  `arun_stream` work inside a running loop (FastAPI). There, `agent.run()` and `agent.run_stream()`
+  raise an error that points to the async methods. One catalog is used for the whole run.
+- With `arun` / `arun_stream`, async tools run on the caller's loop and synchronous ones in threads.
+- A call to an MCP tool is sent once instead of three times: a call that failed or timed out
+  (`read_timeout`) may have been executed by the server, and nothing says a remote tool can be run
+  twice. The model reads the error and decides. `max_retries` on the MCP servers
+  (`MCPServerStdio(params, max_retries=3)`) brings the attempts back for tools that allow it.
+- An MCP server has `timeout` seconds to answer when its connection opens (5 s by default for SSE,
+  30 s for Streamable HTTP; no limit for stdio unless `timeout` is given, nor with an `auth`, whose
+  flow may wait for a user). A server that accepts the connection and stays silent, such as a
+  Streamable HTTP endpoint given to `MCPServerSse`, raises `MCPConnectionError` instead of blocking
+  the run for `sse_read_timeout` (300 s).
+- The result of an MCP tool is sent to the model once. A server that returns structured content
+  also sends it as text, and both reached the model, with the empty fields of each block
+  (`"annotations":null,"meta":null`): the structured content is now sent alone when the text only
+  repeats it (`{"count":1,"rows":[...]}` instead of `{"type":"text","text":"{\n  \"count\": 1, ...",
+  "annotations":null,"meta":null,"structuredContent":{"count":1,"rows":[...]}}`), and a block no
+  longer carries its empty fields. A result whose text says something else keeps its blocks next
+  to `structuredContent`, as before. Code that read `json.loads(result)["text"]` on such a result
+  reads the structured content instead.
+- `mcp` is pinned to 2.3.0 and `httpx2` is a new dependency.
 - Independent branches of a flow run in parallel: a node starts as soon as all its
   parents are done.
 - `FlowRunner.run()` returns the results of every node as a dict instead of printing the
@@ -108,7 +175,19 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Temporal tests: the server can be given with `TEMPORAL_TEST_SERVER_PATH` (test server) or
   `TEMPORAL_CLI_PATH` (local dev server); without a server, workflow tests are skipped with
   the reason instead of failing, except in CI where they still fail.
-
+- A tool call left half-written by the provider's content filter was run, with empty or partial
+  arguments: it is now refused like one cut by the output token limit, and a run whose calls are
+  cut two turns in a row ends with the reason of the cut (`"content_filter"` or `"length"`).
+- A `final_result` call cut by the output token limit could be taken as the whole answer when what
+  was written of it validated (a schema whose fields all have defaults): it is now refused and the
+  model answers again.
+- A run raised `KeyError: 'id'` when the history held a tool call without an `id` (a history
+  written by another system).
+- A delegated agent stopped by the output token limit or the content filter without an answer was
+  reported to the orchestrator as an empty, incomplete answer: it is now a failed delegation.
+- `AgentResponse.to_dict()` and `ToolResponse.to_dict()` raised when the metadata of a tool result
+  could not be copied; such a value is now kept by reference.
+- An async function tool under `TemporalDurability` returned `<coroutine object ...>` to the model.
 - A tool that returned `0`, `False`, `[]` or `{}` sent an empty result to the model: the value is
   now cast to text like any other (`"0"`, `"false"`, `"[]"`, `"{}"`). `None` is still an empty result.
 - `ResponseOpenAI` raised on a response left `incomplete` by `max_output_tokens` or the content

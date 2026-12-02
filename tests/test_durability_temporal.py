@@ -168,8 +168,8 @@ def get_currency_rate(currency: str) -> str:
     return "1.08"
 
 
-def get_cited_rate(currency: str) -> ToolReturn:
-    """Exchange rate for a currency, with its source."""
+async def get_cited_rate(currency: str) -> ToolReturn:
+    """Exchange rate for a currency, with its source. Async: the activity must await it."""
     CALLS["tool"] += 1
     return ToolReturn(return_value="1.08", metadata={"source": "ECB", "currency": currency})
 
