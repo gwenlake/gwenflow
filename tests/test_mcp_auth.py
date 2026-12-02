@@ -57,7 +57,7 @@ def protected(monkeypatch):
     Both are ASGI applications: requests are routed by host, on the transport
     the client would open a socket with.
     """
-    state = SimpleNamespace(valid=set(), issued=[], authorization_requests=[], calls=[])
+    state = SimpleNamespace(valid=set(), issued=[], authorization_requests=[], calls=[], refuse_client=False)
 
     async def metadata(request):
         state.authorization_requests.append(dict(request.headers))
@@ -74,6 +74,8 @@ def protected(monkeypatch):
 
     async def token(request):
         state.authorization_requests.append(dict(request.headers))
+        if state.refuse_client:
+            return JSONResponse({"error": "invalid_client"}, status_code=401)
         value = f"token-{len(state.issued) + 1}"
         state.issued.append(value)
         state.valid.add(value)
@@ -163,6 +165,22 @@ def test_server_asking_for_credentials_fails_with_its_name_and_the_status(protec
     asyncio.run(run())
 
 
+def test_credentials_refused_by_the_authorization_server_fail_with_the_server_name(protected):
+    """A wrong client id or secret: the SDK only raised an `ExceptionGroup` around `OAuthTokenError`."""
+    protected.refuse_client = True
+    auth = ClientCredentialsOAuthProvider(
+        server_url=RESOURCE, issuer=ISSUER, storage=_Storage(), client_id="gwenflow", client_secret="wrong"
+    )
+    server = MCPServerStreamableHttp({"url": RESOURCE, "auth": auth}, name="docs")
+
+    async def run():
+        async with asyncio.timeout(20), protected.app.router.lifespan_context(protected.app):
+            with pytest.raises(MCPConnectionError, match="MCP server docs: connection failed: OAuthTokenError.*401"):
+                await server.aget_tools()
+
+    asyncio.run(run())
+
+
 def test_wrong_url_fails_with_its_name_and_the_status(monkeypatch):
     async def dispatch(self, request):
         return httpx2.Response(404, text="Not Found")
@@ -191,7 +209,7 @@ def test_auth_gets_a_token_and_renews_the_one_revoked_during_a_run(protected, he
 
     assert response.finish_reason == "stop"
     assert protected.issued == ["token-1", "token-2"]
-    assert [json.loads(result)["text"] for result in results] == ["Bearer token-1", "Bearer token-2"]
+    assert [json.loads(result)["result"] for result in results] == ["Bearer token-1", "Bearer token-2"]
     # The headers of the MCP server go to the MCP server only, and are asked for at every request.
     tenants_seen = [tenant for _, tenant in protected.calls]
     assert all(tenants_seen) and len(tenants_seen) == 4
@@ -208,7 +226,7 @@ def test_call_refused_during_a_run_tells_the_model_the_status(protected):
     response, results = _run(protected, _two_calls(server, before_second_call=protected.valid.clear))
 
     assert response.finish_reason == "stop"
-    assert json.loads(results[0])["text"] == "Bearer static"
+    assert json.loads(results[0])["result"] == "Bearer static"
     assert results[1].startswith("Error executing tool 'whoami': Server returned an error response")
     assert "HTTP 401 Unauthorized" in results[1]
 

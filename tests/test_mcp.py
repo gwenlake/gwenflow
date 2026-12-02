@@ -76,10 +76,10 @@ def test_result_to_str_empty_content():
     assert _result_to_str(result) == ""
 
 
-def test_result_to_str_single_block_uses_model_dump_json():
+def test_result_to_str_single_block_is_the_block_without_its_empty_fields():
     block = TextContent(type="text", text="hi")
     result = CallToolResult(content=[block])
-    assert _result_to_str(result) == block.model_dump_json()
+    assert _result_to_str(result) == '{"type":"text","text":"hi"}'
 
 
 def test_result_to_str_multi_block_concats_as_json():
@@ -87,13 +87,29 @@ def test_result_to_str_multi_block_concats_as_json():
     result = CallToolResult(content=blocks)
     out = _result_to_str(result)
     parsed = json.loads(out)
-    assert parsed == [block.model_dump() for block in blocks]
+    assert parsed == [block.model_dump(exclude_none=True) for block in blocks]
 
 
 @pytest.mark.parametrize("value", [{"remaining": 17}, 0, False, [], {}, "", None])
 def test_mcp_structured_only_result_preserves_json_values(value):
     result = CallToolResult(content=[], structured_content=value)
     assert json.loads(_result_to_str(result)) == value
+
+
+@pytest.mark.parametrize(
+    ("text", "structured"),
+    [
+        ('{\n  "count": 1,\n  "rows": [{"name": "Veille"}]\n}', {"count": 1, "rows": [{"name": "Veille"}]}),
+        ("Paris", {"result": "Paris"}),
+        ("42", {"result": 42}),
+        ("[1, 2]", [1, 2]),
+    ],
+    ids=["json-object", "wrapped-text", "wrapped-number", "json-list"],
+)
+def test_mcp_text_that_repeats_the_structured_content_is_sent_once(text, structured):
+    """A server sends its structured content as text too, for the clients that do not read it."""
+    result = CallToolResult(content=[TextContent(type="text", text=text)], structured_content=structured)
+    assert json.loads(_result_to_str(result)) == structured
 
 
 @pytest.mark.parametrize("texts", [["summary"], ["summary", "details"]])
@@ -426,7 +442,7 @@ def test_streamable_http_isolates_concurrent_discovery_and_tool_calls(monkeypatc
     async def call(tool, user):
         token.set(user)
         result = await tool.arun(value=user)
-        assert json.loads(result)["text"] == user
+        assert json.loads(result)["result"] == user
 
     async def run():
         async with asyncio.timeout(10), app.router.lifespan_context(app):
@@ -688,7 +704,7 @@ def test_async_run_starts_a_stdio_server_once(tmp_path):
         async with asyncio.timeout(30):
             agent = _agent_calling(server, calls)
             await agent.arun("echo twice")
-            return [json.loads(m.content)["text"] for m in agent.history.messages if m.role == "tool"]
+            return [json.loads(m.content)["result"] for m in agent.history.messages if m.role == "tool"]
 
     assert sorted(asyncio.run(run())) == ["m1", "m2"]
     assert len(log.read_text().split()) == 1
@@ -838,3 +854,164 @@ def test_run_session_is_not_reused_from_another_event_loop(sse_endpoint):
 
     asyncio.run(run())
     assert [event for event, _ in events] == ["connect", "connect", "cleanup", "cleanup"]
+
+
+# ---------------------------------------------------------------------------
+# One attempt per tool call, and connections that fail with the server's name
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("max_retries", "attempts"), [(None, 1), (2, 2)], ids=["default", "max_retries"])
+def test_failed_tool_call_is_not_sent_again_unless_asked(sse_endpoint, max_retries, attempts):
+    """A call that timed out may have been executed: the server is not asked twice by default."""
+    from gwenflow import Agent, ChatOpenAI
+    from gwenflow.types import ToolCall
+
+    session, _ = sse_endpoint
+    session.call_tool.side_effect = MCPError(-32001, "Request 'tools/call' timed out")
+    options = {} if max_retries is None else {"max_retries": max_retries}
+    server = MCPServerSse({"url": "https://example.test"}, **options)
+    agent = Agent(llm=ChatOpenAI(api_key="test"), mcp_servers=[server])
+
+    message = asyncio.run(agent.arun_tool(ToolCall(id="1", name="get_weather", arguments='{"city":"Paris"}')))
+
+    assert "timed out" in message.content
+    assert session.call_tool.await_count == attempts
+
+
+def test_stdio_command_that_exits_is_named():
+    """The SDK only raised `ExceptionGroup: unhandled errors in a TaskGroup` around `Connection closed`."""
+    from gwenflow.tools.mcp import MCPConnectionError
+
+    server = MCPServerStdio({"command": sys.executable, "args": ["-c", "raise SystemExit(3)"]}, name="files")
+
+    async def run():
+        async with asyncio.timeout(20):
+            await server.aget_tools()
+
+    with pytest.raises(MCPConnectionError, match="MCP server files: connection failed: the server closed"):
+        asyncio.run(run())
+
+
+def test_server_that_never_answers_the_handshake_times_out():
+    """A command that starts and stays silent, as an SSE client on a Streamable HTTP endpoint does."""
+    from gwenflow.tools.mcp import MCPConnectionError
+
+    silent = "import time; time.sleep(60)"
+    server = MCPServerStdio({"command": sys.executable, "args": ["-c", silent], "timeout": 1}, name="files")
+
+    async def run():
+        async with asyncio.timeout(20):
+            await server.aget_tools()
+
+    with pytest.raises(MCPConnectionError, match="MCP server files: connection failed: no answer to the handshake"):
+        asyncio.run(run())
+
+
+def test_handshake_limit_of_http_servers_follows_timeout_and_leaves_auth_alone():
+    from gwenflow.tools import MCPServerStreamableHttp
+
+    assert MCPServerSse({"url": "https://x"})._connect_timeout() == 5
+    assert MCPServerStreamableHttp({"url": "https://x"})._connect_timeout() == 30
+    assert MCPServerStreamableHttp({"url": "https://x", "timeout": 2})._connect_timeout() == 2
+    # An OAuth provider may wait for the user in a browser.
+    assert MCPServerStreamableHttp({"url": "https://x", "auth": object()})._connect_timeout() is None
+    assert MCPServerStdio({"command": "x"})._connect_timeout() is None
+
+
+# ---------------------------------------------------------------------------
+# Elicitation: what a server asks the user during a tool call
+# ---------------------------------------------------------------------------
+
+ELICITING_SERVER = """from typing import Annotated
+
+from mcp.server.mcpserver import Elicit, MCPServer, Resolve
+from pydantic import BaseModel
+
+server = MCPServer("test")
+
+
+class Confirm(BaseModel):
+    ok: bool
+
+
+def confirmation() -> Elicit[Confirm]:
+    return Elicit("Really delete?", Confirm)
+
+
+@server.tool()
+def delete_all(confirm: Annotated[Confirm, Resolve(confirmation)]) -> str:
+    return f"deleted, ok={confirm.ok}"
+
+
+server.run(transport="stdio")
+"""
+
+
+def _delete_all(tmp_path, handler):
+    """The tool result the model reads when it calls a tool that asks the user to confirm."""
+    from gwenflow.types import ToolCall
+
+    script = tmp_path / "eliciting_server.py"
+    script.write_text(ELICITING_SERVER, encoding="utf-8")
+    server = MCPServerStdio({"command": sys.executable, "args": [str(script)]}, name="files", elicitation=handler)
+
+    async def run():
+        async with asyncio.timeout(30):
+            agent = _agent_calling(server, [ToolCall(id="c1", name="delete_all", arguments="{}")])
+            await agent.arun("delete everything")
+            return next(m.content for m in agent.history.messages if m.role == "tool")
+
+    return asyncio.run(run())
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync-handler", "async-handler"])
+def test_elicitation_handler_answers_the_server_and_the_tool_runs(tmp_path, is_async):
+    asked = []
+
+    def answer(request):
+        asked.append(request)
+        return {"ok": True}
+
+    async def answer_async(request):
+        return answer(request)
+
+    assert json.loads(_delete_all(tmp_path, answer_async if is_async else answer)) == {"result": "deleted, ok=True"}
+    (request,) = asked
+    assert (request.server, request.message, request.url) == ("files", "Really delete?", None)
+    assert request.schema["properties"]["ok"]["type"] == "boolean"
+
+
+@pytest.mark.parametrize(("answer", "action"), [(False, "decline"), (None, "cancel")])
+def test_elicitation_the_user_refuses_is_an_error_the_model_reads(tmp_path, answer, action):
+    result = _delete_all(tmp_path, lambda request: answer)
+    assert "isError" in result and f"elicitation was {action}" in result
+
+
+def test_server_that_asks_the_user_fails_the_call_without_a_handler(tmp_path):
+    assert "elicitation capability" in _delete_all(tmp_path, None)
+
+
+def test_elicitation_answers_map_to_the_protocol(monkeypatch):
+    """`True` accepts a page to open without content; a handler that fails cancels the request."""
+    from gwenflow.tools import MCPElicitation
+
+    form = SimpleNamespace(message="Your name?", requested_schema={"type": "object"})
+    page = SimpleNamespace(message="Pay here", url="https://pay.test/1")
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        if request.url is None:
+            raise RuntimeError("no screen")
+        return True
+
+    ask = MCPServerSse({"url": "https://x"}, name="shop", elicitation=handler)._elicitation_callback()
+
+    async def run():
+        return await ask(None, form), await ask(None, page)
+
+    cancelled, accepted = asyncio.run(run())
+    assert (cancelled.action, accepted.action, accepted.content) == ("cancel", "accept", None)
+    assert seen[1] == MCPElicitation(server="shop", message="Pay here", url="https://pay.test/1")
+    assert MCPServerSse({"url": "https://x"})._elicitation_callback() is None

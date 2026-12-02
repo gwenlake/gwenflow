@@ -22,12 +22,19 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Synchronous runs, and explicit sessions (`async with server:`) whose headers are a function,
   keep opening one connection per operation, as do the agents a run delegates to (handoff,
   sub-agent), which run in threads with an event loop of their own.
+- Elicitation: `elicitation` on the three MCP servers takes the function (synchronous or async)
+  that answers what a server asks the user in the middle of a tool call, an `MCPElicitation`
+  with the message and the form's schema, or the page to open. A dict answers the form, `True`
+  accepts, `False` declines, `None` cancels. Both shapes of the protocol are served: the request
+  sent during the call (up to 2025-11-25) and the `InputRequiredResult` answered before the call
+  is sent again (2026-07-28). Without it such a call fails, as before.
 - `tool_prefix` on the MCP servers names their tools `<prefix>_<name>`; a warning reports tools
   of the same name in an agent's catalog.
 - An MCP server that cannot be reached is named by the error. A failure that has a type of its own
   (`ConnectError`, `FileNotFoundError`) keeps it and gets a note; where the SDK only raised
-  `ExceptionGroup: unhandled errors in a TaskGroup` (Streamable HTTP), an `MCPConnectionError`
-  gives the server and the cause.
+  `ExceptionGroup: unhandled errors in a TaskGroup` (Streamable HTTP, a stdio command that exits
+  at once, credentials the authorization server refuses), an `MCPConnectionError` gives the server
+  and the cause.
 - `auth` on the HTTP MCP servers (`MCPServerStreamableHttp`, `MCPServerSse`): an `httpx2.Auth`,
   such as the OAuth providers of the MCP SDK (`OAuthClientProvider`,
   `ClientCredentialsOAuthProvider`). The provider gets its token and renews it when the server
@@ -112,6 +119,23 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `arun_stream` work inside a running loop (FastAPI). There, `agent.run()` and `agent.run_stream()`
   raise an error that points to the async methods. One catalog is used for the whole run.
 - With `arun` / `arun_stream`, async tools run on the caller's loop and synchronous ones in threads.
+- A call to an MCP tool is sent once instead of three times: a call that failed or timed out
+  (`read_timeout`) may have been executed by the server, and nothing says a remote tool can be run
+  twice. The model reads the error and decides. `max_retries` on the MCP servers
+  (`MCPServerStdio(params, max_retries=3)`) brings the attempts back for tools that allow it.
+- An MCP server has `timeout` seconds to answer when its connection opens (5 s by default for SSE,
+  30 s for Streamable HTTP; no limit for stdio unless `timeout` is given, nor with an `auth`, whose
+  flow may wait for a user). A server that accepts the connection and stays silent, such as a
+  Streamable HTTP endpoint given to `MCPServerSse`, raises `MCPConnectionError` instead of blocking
+  the run for `sse_read_timeout` (300 s).
+- The result of an MCP tool is sent to the model once. A server that returns structured content
+  also sends it as text, and both reached the model, with the empty fields of each block
+  (`"annotations":null,"meta":null`): the structured content is now sent alone when the text only
+  repeats it (`{"count":1,"rows":[...]}` instead of `{"type":"text","text":"{\n  \"count\": 1, ...",
+  "annotations":null,"meta":null,"structuredContent":{"count":1,"rows":[...]}}`), and a block no
+  longer carries its empty fields. A result whose text says something else keeps its blocks next
+  to `structuredContent`, as before. Code that read `json.loads(result)["text"]` on such a result
+  reads the structured content instead.
 - `mcp` is pinned to 2.3.0 and `httpx2` is a new dependency.
 - Independent branches of a flow run in parallel: a node starts as soon as all its
   parents are done.

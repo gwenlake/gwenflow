@@ -73,7 +73,7 @@ def test_concurrent_fastapi_requests_refresh_credentials_for_each_mcp_call(monke
                 ]
             )
             await agent.arun("Call echo twice")
-            return [json.loads(msg.content)["text"] for msg in agent.history.get() if msg.role == "tool"]
+            return [json.loads(msg.content)["result"] for msg in agent.history.get() if msg.role == "tool"]
         finally:
             current_user.reset(token)
 

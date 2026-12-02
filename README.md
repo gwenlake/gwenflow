@@ -304,8 +304,29 @@ docs = MCPServerStreamableHttp(
 
 A provider holds the token of one identity. When each user signs in to the server (`OAuthClientProvider`, authorization code flow), build one server object per user, with that user's provider and storage. `headers` and `auth` can be used together: the headers are sent to the MCP server only, never to the authorization server.
 
+A server can ask the user something in the middle of a tool call (elicitation): a confirmation, a missing value, a page to open for a payment. `elicitation` on a server takes the function that answers, synchronous or async:
+
+```python
+from gwenflow.tools import MCPElicitation
+
+
+def ask_user(request: MCPElicitation):
+    """A dict answers the form, True accepts, False declines, None cancels."""
+    if request.url:  # a page to open, for what must not go through the model
+        return input(f"{request.message}\nOpen {request.url}? [y/N] ").lower() == "y"
+    print(request.message)
+    return {name: input(f"{name}: ") for name in request.schema["properties"]}
+
+
+docs = MCPServerStreamableHttp({"url": "https://mcp.example.com/mcp"}, elicitation=ask_user)
+```
+
+The tool call waits for the answer, then goes on; a refusal reaches the model as the tool's error. Without `elicitation` the server is told the client cannot ask, and such a call fails. The function runs in the context the run started in; a synchronous one runs in a thread, so it may block on the user. On a server older than the 2026-07-28 protocol the wait counts in `read_timeout`.
+
 - `tool_prefix="docs"` names the tools `docs_<name>`, to tell apart two servers that have a tool of the same name.
 - `read_timeout` (seconds, no limit by default) is the time a server has to answer a tool call, on the three transports.
+- A tool call is sent once: a call that failed or timed out may have been executed by the server, so the model reads the error and decides. `max_retries=3` on a server whose tools can be run twice sends a failed call again.
+- `timeout` is also the time a server has to answer when the connection opens (5 s for SSE, 30 s for Streamable HTTP, no limit for stdio unless given, nor with an `auth`).
 - A server that cannot be reached fails the run; the error names it, with the HTTP status when the server answered one (`MCP server docs: connection failed: HTTP 401 Unauthorized`). A call refused during a run does not fail the run: the model reads the status in the tool result.
 - A function tool can be async too (`Tool(async_function)`); it runs on the caller's event loop.
 

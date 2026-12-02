@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from gwenflow.tools.duckduckgo import DuckDuckGoNewsTool, DuckDuckGoSearchTool
     from gwenflow.tools.local_file_system import LocalFileReadTool, LocalFileWriteTool
     from gwenflow.tools.mcp import (
+        MCPElicitation,
         MCPServer,
         MCPServerSse,
         MCPServerSseParams,
@@ -63,6 +64,7 @@ _LAZY_TOOLS = {
     "LocalFileWriteTool": "gwenflow.tools.local_file_system",
     "LsTool": "gwenflow.tools.coding",
     "MCPServer": "gwenflow.tools.mcp",
+    "MCPElicitation": "gwenflow.tools.mcp",
     "MCPServerSse": "gwenflow.tools.mcp",
     "MCPServerSseParams": "gwenflow.tools.mcp",
     "MCPServerStdio": "gwenflow.tools.mcp",
@@ -126,6 +128,7 @@ __all__ = [
     "YahooFinanceScreen",
     "TavilyWebSearchTool",
     "MCPServer",
+    "MCPElicitation",
     "MCPServerSse",
     "MCPServerSseParams",
     "MCPServerStdio",

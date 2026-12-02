@@ -31,6 +31,29 @@ class MCPConnectionError(RuntimeError):
     """
 
 
+@dataclass(frozen=True)
+class MCPElicitation:
+    """What an MCP server asks the user in the middle of a tool call.
+
+    A form (`schema`, the JSON Schema of the answer: flat, primitive fields) or
+    a page to open (`url`), for what must not go through the model: a payment,
+    a sign-in to a third party.
+    """
+
+    server: str
+    message: str
+    schema: dict[str, Any] | None = None
+    url: str | None = None
+
+
+ElicitationHandler = Callable[[MCPElicitation], Any]
+"""Answers an `MCPElicitation`, synchronous or async.
+
+A dict is the user's answer to a form; `True` accepts (the user agrees to open
+the page); `False` declines; `None` cancels (the user did not answer).
+"""
+
+
 if TYPE_CHECKING:
     # The `mcp` SDK drags a whole Starlette/uvicorn stack in (~14 MiB of RSS) that
     # a client-side deployment never runs. Annotations are strings here thanks to
@@ -80,21 +103,45 @@ class _MCPTool(BaseTool):
         return await super()._arun(**kwargs)
 
 
+def _repeats_structured(text: str, structured: Any) -> bool:
+    """Whether a text block only says again what the structured content holds.
+
+    The specification asks a server that returns structured content to also send it as
+    text, for the clients that do not read it: the JSON itself, or the bare value when
+    the SDK wrapped it as `{"result": value}`.
+    """
+    values = [structured]
+    if isinstance(structured, dict) and list(structured) == ["result"]:
+        values.append(structured["result"])
+    if any(isinstance(value, str) and value == text for value in values):
+        return True
+    try:
+        return json.loads(text) in values
+    except ValueError:
+        return False
+
+
 def _result_to_str(result: CallToolResult) -> str:
+    """The text of a tool result for the model: what the server returned, said once."""
     # Explicit JSON null is a valid structured result on modern MCP servers.
     has_structured = "structured_content" in result.model_fields_set
-    blocks = [item.model_dump(mode="json") for item in result.content]
+    blocks = [item.model_dump(mode="json", exclude_none=True) for item in result.content]
+    if has_structured and not result.is_error:
+        texts = [block.get("text") for block in blocks if block.get("type") == "text"]
+        if len(texts) == len(blocks) and all(_repeats_structured(text, result.structured_content) for text in texts):
+            # No block adds anything to the structured content: it is sent alone, not twice.
+            return json.dumps(result.structured_content, ensure_ascii=False, separators=(",", ":"))
     if result.is_error:
         payload = {"isError": True, "content": blocks}
     elif not blocks:
-        return json.dumps(result.structured_content, ensure_ascii=False) if has_structured else ""
+        return ""
     elif len(blocks) == 1:
         # Keep fields such as "text" directly accessible to existing callers.
         payload = blocks[0]
     elif has_structured:
         payload = {"content": blocks}
     else:
-        return json.dumps(blocks)
+        return json.dumps(blocks, ensure_ascii=False, separators=(",", ":"))
 
     if has_structured:
         payload["structuredContent"] = result.structured_content
@@ -168,6 +215,8 @@ class MCPServerStdioParams(TypedDict):
     cwd: NotRequired[str | Path]
     encoding: NotRequired[str]
     encoding_error_handler: NotRequired[Literal["strict", "ignore", "replace"]]
+    timeout: NotRequired[float]
+    """Seconds the command has to start and answer the handshake; no limit by default."""
     read_timeout: NotRequired[float]
 
 
@@ -355,8 +404,16 @@ class _SessionMCPServer(MCPServer, abc.ABC):
     _connect_mode: Literal["auto", "legacy"] = "auto"
     _streamable_http = False
 
-    def __init__(self, tool_prefix: str | None = None) -> None:
+    def __init__(
+        self, tool_prefix: str | None = None, max_retries: int = 1, elicitation: ElicitationHandler | None = None
+    ) -> None:
         self.tool_prefix = tool_prefix
+        self.elicitation = elicitation
+        """Answers what the server asks the user during a tool call (see `ElicitationHandler`).
+        Without it the server is told the client cannot ask, and such a call fails."""
+        self.max_retries = max_retries
+        """Attempts a tool call gets. One by default: nothing says a remote tool can be
+        run twice, and a call that timed out may still have been executed by the server."""
         self._bound: ContextVar[_BoundSession | None] = ContextVar("mcp_session", default=None)
         self._exit_stack: ContextVar[AsyncExitStack | None] = ContextVar("mcp_exit_stack", default=None)
         self._session: ContextVar[MCPSession | None] = ContextVar("mcp_run_session", default=None)
@@ -382,23 +439,91 @@ class _SessionMCPServer(MCPServer, abc.ABC):
         """Seconds a server has to answer one request (`read_timeout`); no limit unless asked."""
         return getattr(self, "params", {}).get("read_timeout")
 
+    def _connect_timeout(self) -> float | None:
+        """Seconds a server has to answer the handshake (`timeout`); no limit unless asked."""
+        return getattr(self, "params", {}).get("timeout")
+
+    def _elicitation_callback(self) -> Callable[..., Awaitable[Any]] | None:
+        """The SDK callback that hands a server's question to `elicitation`.
+
+        It serves both shapes of the protocol: the request a server sends in the
+        middle of a call (up to 2025-11-25) and the `InputRequiredResult` the
+        SDK answers before it sends the call again (2026-07-28).
+        """
+        handler = self.elicitation
+        if handler is None:
+            return None
+
+        async def ask(context: Any, params: Any) -> Any:
+            from mcp.types import ElicitResult
+
+            url = getattr(params, "url", None)
+            request = MCPElicitation(
+                server=self.name, message=params.message, schema=getattr(params, "requested_schema", None), url=url
+            )
+            try:
+                if inspect.iscoroutinefunction(handler):
+                    answer = await handler(request)
+                else:
+                    # A synchronous handler waits for a person (`input()`): not on the event loop.
+                    answer = await asyncio.to_thread(handler, request)
+                    if inspect.isawaitable(answer):
+                        answer = await answer
+            except Exception as e:
+                logger.warning(f"MCP server {self.name}: the elicitation handler failed, the request is cancelled: {e}")
+                return ElicitResult(action="cancel")
+            if answer is None:
+                return ElicitResult(action="cancel")
+            if answer is False:
+                return ElicitResult(action="decline")
+            if answer is True:
+                return ElicitResult(action="accept", content=None if url else {})
+            return ElicitResult(action="accept", content=dict(answer))
+
+        return ask
+
     @asynccontextmanager
     async def _open_client(self) -> AsyncIterator[_BoundSession]:
         from mcp import Client
+        from mcp.shared.exceptions import MCPError
+        from mcp.types import CONNECTION_CLOSED
 
         connected = False
         http_errors: _HttpErrors = {}
+        limit = self._connect_timeout()
+        deadline = asyncio.timeout(limit)
         try:
-            async with Client(
-                self._streams(http_errors),
-                mode=self._connect_mode,
-                cache=None,
-                read_timeout_seconds=self._read_timeout(),
-            ) as client:
+            async with AsyncExitStack() as stack:
+                async with deadline:
+                    client = await stack.enter_async_context(
+                        Client(
+                            self._streams(http_errors),
+                            mode=self._connect_mode,
+                            cache=None,
+                            read_timeout_seconds=self._read_timeout(),
+                            elicitation_callback=self._elicitation_callback(),
+                        )
+                    )
                 connected = True
                 yield _BoundSession(client.session, client, self._streamable_http, http_errors)
         except Exception as e:
+            if deadline.expired() and not connected:
+                # A server that accepts the connection and never answers: an SSE client on a
+                # Streamable HTTP endpoint, a command that starts and stays silent.
+                raise MCPConnectionError(
+                    f"MCP server {self.name}: connection failed: no answer to the handshake within {limit:g} s"
+                ) from e
             cause = _root_cause(e)
+            if not connected and isinstance(cause, MCPError) and cause.code == CONNECTION_CLOSED:
+                # A command that exits at once, a server that hangs up: the SDK only reports a group of errors.
+                raise MCPConnectionError(
+                    f"MCP server {self.name}: connection failed: the server closed the connection before answering"
+                ) from e
+            if not connected and isinstance(cause, _oauth_errors()):
+                # The authorization server refused the `auth` (a wrong client id or secret, a scope it does not grant).
+                raise MCPConnectionError(
+                    f"MCP server {self.name}: connection failed: {type(cause).__name__}: {cause}"
+                ) from e
             status = None if connected else _http_error(cause, http_errors, (LOST_HTTP_STATUS, NO_SUCH_ENDPOINT))
             if status is not None:
                 # The SDK only says "Server returned an error response" or "Not Found": name the server and the status.
@@ -461,6 +586,7 @@ class _SessionMCPServer(MCPServer, abc.ABC):
             _mcp_description=mcp_tool.description or "",
             _mcp_parameters=mcp_tool.input_schema,
             function=call,
+            max_retries=self.max_retries,
         )
 
     async def connect(self) -> None:
@@ -500,6 +626,12 @@ class _SessionMCPServer(MCPServer, abc.ABC):
         await self.cleanup()
 
 
+def _oauth_errors() -> type[BaseException]:
+    from mcp.client.auth.exceptions import OAuthFlowError
+
+    return OAuthFlowError
+
+
 def _transport_errors() -> type[BaseException]:
     import httpx2
 
@@ -517,8 +649,16 @@ class _HttpMCPServer(_SessionMCPServer):
             return None
         return super()._shared_session()
 
+    _default_timeout: float = 30
+
     def _streams(self, http_errors: _HttpErrors) -> Transport:
         return self._create_streams(http_errors)
+
+    def _connect_timeout(self) -> float | None:
+        # An `auth` may wait for a user in a browser during the handshake: its flow has its own limits.
+        if self.params.get("auth") is not None:
+            return None
+        return self.params.get("timeout", self._default_timeout)
 
     def _is_server(self, url: Any) -> bool:
         """Whether `url` is on the origin of the MCP server, and not on the one of its authorization server."""
@@ -588,14 +728,17 @@ class MCPServerSse(_HttpMCPServer):
     """MCP server using HTTP + SSE transport."""
 
     _connect_mode = "legacy"
+    _default_timeout = 5
 
     def __init__(
         self,
         params: MCPServerSseParams,
         name: str | None = None,
         tool_prefix: str | None = None,
+        max_retries: int = 1,
+        elicitation: ElicitationHandler | None = None,
     ) -> None:
-        super().__init__(tool_prefix)
+        super().__init__(tool_prefix, max_retries, elicitation)
         self.params = params
         self._name = name or f"sse:{params['url']}"
 
@@ -618,7 +761,7 @@ class MCPServerSse(_HttpMCPServer):
             url=self.params["url"],
             headers=headers,
             auth=self.params.get("auth"),
-            timeout=self.params.get("timeout", 5),
+            timeout=self.params.get("timeout", self._default_timeout),
             sse_read_timeout=self.params.get("sse_read_timeout", DEFAULT_SSE_READ_TIMEOUT),
             **options,
         ) as streams:
@@ -631,9 +774,14 @@ class MCPServerStreamableHttp(_HttpMCPServer):
     _streamable_http = True
 
     def __init__(
-        self, params: MCPServerStreamableHttpParams, name: str | None = None, tool_prefix: str | None = None
+        self,
+        params: MCPServerStreamableHttpParams,
+        name: str | None = None,
+        tool_prefix: str | None = None,
+        max_retries: int = 1,
+        elicitation: ElicitationHandler | None = None,
     ) -> None:
-        super().__init__(tool_prefix)
+        super().__init__(tool_prefix, max_retries, elicitation)
         self.params = params
         self._name = name or f"streamable_http:{params['url']}"
 
@@ -647,7 +795,7 @@ class MCPServerStreamableHttp(_HttpMCPServer):
         from mcp.client.streamable_http import streamable_http_client
 
         timeout = httpx2.Timeout(
-            self.params.get("timeout", 30),
+            self.params.get("timeout", self._default_timeout),
             read=self.params.get("sse_read_timeout", DEFAULT_SSE_READ_TIMEOUT),
         )
         async with self._http_client(timeout, http_errors=http_errors) as client:
@@ -665,8 +813,10 @@ class MCPServerStdio(_SessionMCPServer):
         params: MCPServerStdioParams,
         name: str | None = None,
         tool_prefix: str | None = None,
+        max_retries: int = 1,
+        elicitation: ElicitationHandler | None = None,
     ) -> None:
-        super().__init__(tool_prefix)
+        super().__init__(tool_prefix, max_retries, elicitation)
         self.params = params
         self._name = name or f"stdio:{params['command']}"
 
