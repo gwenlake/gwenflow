@@ -15,7 +15,7 @@ from unittest.mock import MagicMock
 import pytest
 from pydantic import BaseModel
 
-from gwenflow.agents.agent import CUT_SHORT_TOOL_CALL, Agent
+from gwenflow.agents.agent import CUT_SHORT_TOOL_CALL, FILTERED_TOOL_CALL, Agent
 from gwenflow.llms.base import ChatBase, normalize_finish_reason
 from gwenflow.tools import BaseTool
 from gwenflow.types import AgentResponse, ModelResponse, RequestUsage, TextContent, ToolCall
@@ -614,3 +614,69 @@ def test_openai_stream_without_usage_chunk_still_reports_length(monkeypatch):
     chunks = [_openai_chunk("Once"), _openai_chunk(finish_reason="length")]
     responses = list(_openai(monkeypatch, iter(chunks)).stream("hi"))
     assert responses[-1].finish_reason == "length"
+
+
+class _Summary(BaseModel):
+    summary: str = ""
+
+
+@pytest.mark.parametrize("path", PATHS)
+@pytest.mark.parametrize("arguments", [{}, {"summary": "par"}, ""])
+def test_final_result_cut_by_the_limit_is_not_an_answer(path, arguments):
+    """What was written of it validates (every field has a default), yet the answer is not whole."""
+    cut = ToolCall(id="c1", name="final_result", arguments=arguments)
+    whole = ToolCall(id="c2", name="final_result", arguments='{"summary": "all of it"}')
+    llm = _scripted_llm([_turn(tool_calls=[cut], finish_reason="length"), _turn(tool_calls=[whole])])
+    agent = Agent(llm=llm, tools=[AddTool()], response_model=_Summary)
+    response = _run(agent, path)
+
+    assert response.parsed == _Summary(summary="all of it")
+    assert response.finish_reason == "stop"
+    refused = next(m for m in agent.history.messages if m.role == "tool")
+    assert refused.content == CUT_SHORT_TOOL_CALL.format(name="final_result")
+
+
+@pytest.mark.parametrize("path", PATHS)
+@pytest.mark.parametrize("arguments", ["", '{"a": 1, "b"'])
+def test_tool_call_cut_by_the_content_filter_is_not_run(path, arguments):
+    tool = AddTool()
+    cut = ToolCall(id="c1", name="add", arguments=arguments)
+    agent = Agent(
+        llm=_scripted_llm([_turn(tool_calls=[cut], finish_reason="content_filter"), _turn("ok")]), tools=[tool]
+    )
+    response = _run(agent, path)
+
+    assert tool.calls == 0
+    assert response.content == "ok"
+    turn = next(m for m in agent.history.messages if m.role == "assistant" and m.tool_calls)
+    assert turn.tool_calls[0]["function"]["arguments"] == "{}"
+    refused = next(m for m in agent.history.messages if m.role == "tool")
+    assert refused.content == FILTERED_TOOL_CALL.format(name="add")
+
+
+def test_run_gives_up_with_the_reason_its_tool_calls_were_cut():
+    cut = [ToolCall(id=f"c{i}", name="add", arguments='{"a"') for i in (1, 2)]
+    turns = [_turn(tool_calls=[c], finish_reason="content_filter") for c in cut] + [_turn("never reached")]
+    response = Agent(llm=_scripted_llm(turns), tools=[AddTool()]).run("go")
+    assert response.finish_reason == "content_filter"
+    assert response.content is None
+
+
+def test_history_with_a_tool_call_that_has_no_id_still_runs():
+    """A history written by another system: nothing to record must not read its tool calls."""
+    history = [
+        {"role": "user", "content": "add"},
+        {"role": "assistant", "tool_calls": [{"type": "function", "function": {"name": "add", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "x", "content": "3"},
+        {"role": "assistant", "content": "3"},
+        {"role": "user", "content": "again"},
+    ]
+    agent = Agent(llm=_scripted_llm([_turn("3 again"), _turn("and again")]), tools=[AddTool()])
+    assert agent.run(history).content == "3 again"
+    assert agent.run("once more").content == "and again"
+
+
+@pytest.mark.parametrize("reason", ["length", "content_filter"])
+def test_delegated_agent_stopped_without_an_answer_has_failed(reason):
+    gave_up = AgentResponse(agent_id="w", content=None, finish_reason=reason)
+    assert Agent._delegation_result("Delegation", "writer", gave_up).startswith("[Delegation failed]")

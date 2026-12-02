@@ -299,6 +299,9 @@ class Tool(BaseTool):
             super().__post_init__()
 
     def _run(self, **kwargs: Any) -> Any:
+        if inspect.iscoroutinefunction(self.function):
+            # Reached outside `run` / `arun` only: a caller that drives `_run` itself, in a thread.
+            return asyncio.run(self.function(**kwargs))
         return self.function(**kwargs)
 
     def run(self, **kwargs: Any) -> str | ToolReturn:

@@ -48,14 +48,16 @@ class SkillsCapability(_Strict):
 
 
 class McpCapability(_Strict):
-    """``- MCP: https://mcp.example.com/sse``, or ``{url, id, headers}``, or ``{command, args, env, cwd}``.
+    """``- MCP: https://mcp.example.com/sse``, or ``{url, id, headers, transport}``, or ``{command, args, env, cwd}``.
 
+    ``transport`` is ``sse`` (the default) or ``streamable_http`` (also written ``http``).
     ``${NAME}`` in the values is read from the environment, so tokens stay out of the files.
     """
 
     url: Optional[str] = None
     id: Optional[str] = None
     headers: Dict[str, str] = Field(default_factory=dict)
+    transport: Optional[Literal["sse", "streamable_http", "http"]] = None
     command: Optional[str] = None
     args: List[str] = Field(default_factory=list)
     env: Dict[str, str] = Field(default_factory=dict)
@@ -65,6 +67,8 @@ class McpCapability(_Strict):
     def _one_transport(self) -> "McpCapability":
         if (self.url is None) == (self.command is None):
             raise ValueError("an MCP server has either `url` or `command`")
+        if self.transport is not None and self.url is None:
+            raise ValueError("`transport` goes with `url`: a `command` server speaks over stdio")
         return self
 
 

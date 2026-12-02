@@ -9,7 +9,7 @@ import threading
 import time
 import warnings
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import (
@@ -99,6 +99,25 @@ _CURRENT_TOOL_CALL_ID: contextvars.ContextVar[Optional[str]] = contextvars.Conte
     "gwenflow_current_tool_call_id", default=None
 )
 
+
+def _warn_same_name_tools(tools: List[BaseTool]) -> None:
+    names = [tool.name for tool in tools]
+    twice = sorted({name for name in names if names.count(name) > 1})
+    if twice:
+        logger.warning(
+            f"Several tools are named {twice}: the last one of each name is the one called. "
+            "Give an MCP server a `tool_prefix` to tell its tools apart."
+        )
+
+
+def _in_event_loop() -> bool:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
+
+
 # One tool catalog per run, shared with that run's worker threads.
 _RUN_TOOLS: contextvars.ContextVar[Optional[tuple["Agent", List[BaseTool]]]] = contextvars.ContextVar(
     "gwenflow_run_tools", default=None
@@ -173,6 +192,11 @@ shorten its arguments, a second cut means the limit is too low for the task."""
 CUT_SHORT_TOOL_CALL = (
     "The call to `{name}` was cut off by the output token limit before its arguments were complete, "
     "so it was not run. Make the call again with shorter arguments, or split the work into several calls."
+)
+
+FILTERED_TOOL_CALL = (
+    "The call to `{name}` was stopped by the provider's content filter before its arguments were complete, "
+    "so it was not run."
 )
 
 
@@ -529,6 +553,12 @@ class Agent:
                 f"[{kind} failed] The '{agent_name}' agent needs the user's "
                 f"approval to run {tools}, which a delegated task cannot ask for."
             )
+        if response.finish_reason in CUT_SHORT_REASONS and not response.content and response.parsed is None:
+            cause = "output token limit" if response.finish_reason == FINISH_LENGTH else "provider's content filter"
+            tracer.mark_error(
+                message=f"{agent_name} was stopped by the {cause}", error_type=f"delegation_{response.finish_reason}"
+            )
+            return f"[{kind} failed] The '{agent_name}' agent was stopped by the {cause} without a final answer."
         if isinstance(response.parsed, BaseModel):
             return response.parsed.model_dump_json()
         if isinstance(response.parsed, (dict, list)):
@@ -1003,7 +1033,7 @@ class Agent:
             tools = tools + [self._final_result_tool()]
         return tools
 
-    def _answer_from_tool_calls(self, tool_calls: List[ToolCall]) -> Optional[str]:
+    def _answer_from_tool_calls(self, tool_calls: List[ToolCall], cut_short: Optional[str] = None) -> Optional[str]:
         """Return the final JSON answer when the turn's tool call *is* the answer.
 
         Two cases qualify, both only with a `response_model`:
@@ -1018,14 +1048,18 @@ class Agent:
         arguments return None so that `run_tool` can feed the validation
         error back to the model as the tool result.
 
+        A call the turn's end cut (`cut_short`, see `_cut_tool_calls`) is never
+        the answer, even when what was written of it validates.
+
         Returns the canonical JSON text to record as the assistant's final
         content, or None when the turn is a normal tool turn.
         """
         if self.response_model is None or not tool_calls:
             return None
         known = {t.name for t in self.get_all_tools()}
+        cut_ids = {id(t) for t in _cut_tool_calls(tool_calls)} if cut_short else set()
         for tool_call in tool_calls:
-            if tool_call.name in known:
+            if tool_call.name in known or id(tool_call) in cut_ids:
                 continue
             args = self._parse_tool_args(tool_call)
             if "raw" in args and len(args) == 1:
@@ -1043,7 +1077,7 @@ class Agent:
             return json.dumps(parsed)
         return None
 
-    def _absorb_answer_tool_call(self, response: ModelResponse) -> bool:
+    def _absorb_answer_tool_call(self, response: ModelResponse, cut_short: Optional[str] = None) -> bool:
         """Rewrite in place a response whose tool call is really the final answer.
 
         See `_answer_from_tool_calls`. The tool calls are replaced by a text
@@ -1051,7 +1085,7 @@ class Agent:
         orphan tool call waiting for a tool result) and the normal
         validation path runs. Returns whether the response was rewritten.
         """
-        answer = self._answer_from_tool_calls(response.tool_calls)
+        answer = self._answer_from_tool_calls(response.tool_calls, cut_short)
         if answer is None:
             return False
         response.parts = [p for p in response.parts if not isinstance(p, ToolCall)] + [TextContent(content=answer)]
@@ -1325,6 +1359,9 @@ class Agent:
             instructions=self._reasoning_instructions(),
             llm=self.reasoning_model,
         )
+        if in_workflow() and self.durability is not None:
+            # `reasoning_model` is this run's activity proxy: the step runs as an activity.
+            self.durability.adopt(reasoning_agent)
 
         response = await reasoning_agent.arun(input)
 
@@ -1351,8 +1388,15 @@ class Agent:
         tools = list(self.tools)
         if in_sandbox():
             return tools
+        if any(hasattr(server, "aget_tools") for server in self.mcp_servers) and _in_event_loop():
+            # `server.get_tools()` would say to await the server: the caller holds an agent.
+            raise RuntimeError(
+                "An event loop is running: an agent with MCP servers runs with "
+                "`await agent.arun(...)` or `agent.arun_stream(...)`."
+            )
         for server in self.mcp_servers:
             tools += server.get_tools()
+        _warn_same_name_tools(tools)
         return tools
 
     async def aget_all_tools(self) -> list[BaseTool]:
@@ -1369,10 +1413,43 @@ class Agent:
                 tools.extend(await asyncio.to_thread(server.get_tools))
             else:
                 tools.extend(await discover())
+        _warn_same_name_tools(tools)
         return tools
 
-    def _run_tool_scope(self, tools: Optional[list[BaseTool]]):
-        """Prepare one catalog and bind it while the run is executing or advancing a stream."""
+    async def _open_mcp_sessions(self) -> List[tuple[Any, Any]]:
+        """One session per MCP server for an async run: its discovery and its tool calls share it.
+
+        Without it every operation opens its own connection (a handshake and a
+        listing per tool call, a new process for a stdio server). A server
+        that cannot be reached fails the run, with an error that names it.
+        """
+        sessions: List[tuple[Any, Any]] = []
+        if in_sandbox():
+            return sessions
+        try:
+            for server in self.mcp_servers:
+                open_session = getattr(server, "open_session", None)
+                if open_session is not None:
+                    sessions.append((server, await open_session()))
+        except BaseException:
+            await self._close_mcp_sessions(sessions)
+            raise
+        return sessions
+
+    @staticmethod
+    async def _close_mcp_sessions(sessions: List[tuple[Any, Any]]) -> None:
+        await asyncio.gather(*(session.close() for _, session in sessions), return_exceptions=True)
+
+    @staticmethod
+    @contextmanager
+    def _mcp_sessions_bound(sessions: List[tuple[Any, Any]]) -> Iterator[None]:
+        with ExitStack() as stack:
+            for server, session in sessions:
+                stack.enter_context(server.bind_session(session))
+            yield
+
+    def _run_tool_scope(self, tools: Optional[list[BaseTool]], sessions: Optional[List[tuple[Any, Any]]] = None):
+        """Bind one catalog, and the run's MCP sessions, while the run executes or advances a stream."""
         if tools is None:
             return nullcontext
         llm_tools = self._llm_tools(tools)
@@ -1383,7 +1460,8 @@ class Agent:
             token = _RUN_TOOLS.set((self, tools))
             try:
                 self.llm.tools = llm_tools
-                yield
+                with self._mcp_sessions_bound(sessions or []):
+                    yield
             finally:
                 self.llm.tools = previous
                 _RUN_TOOLS.reset(token)
@@ -1600,18 +1678,20 @@ class Agent:
     def _settle_cut_short_calls(
         self, tool_calls: List[ToolCall], cut_short: Optional[str], agent_response: AgentResponse
     ) -> tuple[List[ToolCall], List[AgentResponseEvent]]:
-        """Answer, without running them, the tool calls the output token limit cut.
+        """Answer, without running them, the tool calls the end of the turn cut.
 
-        See `_cut_tool_calls`: the model is told the call was cut and can make
-        it again with shorter arguments. Returns the other calls and the events
-        of the answered ones (already in `agent_response`).
+        The output token limit or the content filter stopped the turn: see
+        `_cut_tool_calls`. The model is told the call was cut and, for the
+        limit, that it can make it again with shorter arguments. Returns the
+        other calls and the events of the answered ones (already in `agent_response`).
         """
-        if cut_short != FINISH_LENGTH:
+        if cut_short not in CUT_SHORT_REASONS:
             return tool_calls, []
         cut = _cut_tool_calls(tool_calls)
         if not cut:
             return tool_calls, []
-        logger.warning(f"Tool call(s) cut by the output token limit: {[t.name for t in cut]}")
+        logger.warning(f"Tool call(s) cut short ({cut_short}): {[t.name for t in cut]}")
+        notice = CUT_SHORT_TOOL_CALL if cut_short == FINISH_LENGTH else FILTERED_TOOL_CALL
         cut_ids = {id(t) for t in cut}
         turn = next((m for m in reversed(self.history.messages) if m.role == "assistant" and m.tool_calls), None)
         if turn is not None and len(turn.tool_calls) == len(tool_calls):
@@ -1623,7 +1703,7 @@ class Agent:
                 tool_call_id=t.id,
                 tool_name=t.name,
                 tool_call_error=True,
-                content=CUT_SHORT_TOOL_CALL.format(name=t.name),
+                content=notice.format(name=t.name),
             ).to_message()
             for t in cut
         ]
@@ -1700,9 +1780,10 @@ class Agent:
         """The calls of the latest assistant turn that made some."""
         for message in reversed(self.history.messages):
             if message.role == "assistant" and message.tool_calls:
+                functions = [(call, call.get("function") or {}) for call in message.tool_calls]
                 return [
-                    ToolCall(id=call["id"], name=call["function"]["name"], arguments=call["function"]["arguments"])
-                    for call in message.tool_calls
+                    ToolCall(id=call.get("id"), name=function.get("name") or "", arguments=function.get("arguments"))
+                    for call, function in functions
                 ]
         return []
 
@@ -1718,6 +1799,8 @@ class Agent:
         the calls are read from the history. Calls that share an id (a provider
         that sends none) are matched in order.
         """
+        if not tool_messages:
+            return
         calls: Dict[str, List[ToolCall]] = {}
         for tool_call in self._latest_tool_calls() if tool_calls is None else tool_calls:
             calls.setdefault(str(tool_call.id), []).append(tool_call)
@@ -1825,8 +1908,8 @@ class Agent:
         if paused:
             return "approval_required"
         if cut_off:
-            # The model kept writing tool calls longer than its output token limit.
-            return FINISH_LENGTH
+            # The model kept writing tool calls that the limit (or the filter) cut.
+            return cut_short or FINISH_LENGTH
         return "interrupted" if self._stop_requested.is_set() else "max_turns"
 
     async def _arun_tool_round(
@@ -1985,7 +2068,7 @@ class Agent:
             # call llm and tool
             response = self.llm.invoke(input=messages_for_model)
             cut_short = response.finish_reason if response.finish_reason in CUT_SHORT_REASONS else None
-            if self._absorb_answer_tool_call(response):
+            if self._absorb_answer_tool_call(response, cut_short):
                 cut_short = None  # the answer is whole: the limit cut another call of the turn
 
             # usage
@@ -2063,9 +2146,7 @@ class Agent:
 
             if cut_turns >= MAX_CUT_SHORT_TOOL_TURNS:
                 cut_off = True
-                logger.warning(
-                    f"Agent stopped: its tool calls were cut by the output token limit {cut_turns} turns in a row."
-                )
+                logger.warning(f"Agent stopped: its tool calls were cut short {cut_turns} turns in a row.")
                 break
 
         paused = bool(agent_response.pending_approvals)
@@ -2106,10 +2187,15 @@ class Agent:
                 return await self.durability.workflow_agent(self).arun(input, context=context, approvals=approvals)
             await self.durability.before_run(self, input)
         messages, task = self._run_input(input)
-        tools = await self.aget_all_tools() if self.mcp_servers else None
-        scope = self._run_tool_scope(tools)
-        with scope():
-            return await self._arun(messages, task, context, approvals)
+        sessions = await self._open_mcp_sessions() if self.mcp_servers else []
+        try:
+            with self._mcp_sessions_bound(sessions):
+                tools = await self.aget_all_tools() if self.mcp_servers else None
+            scope = self._run_tool_scope(tools, sessions)
+            with scope():
+                return await self._arun(messages, task, context, approvals)
+        finally:
+            await self._close_mcp_sessions(sessions)
 
     async def _arun(
         self,
@@ -2170,7 +2256,7 @@ class Agent:
 
             response = await self.llm.ainvoke(input=messages_for_model)
             cut_short = response.finish_reason if response.finish_reason in CUT_SHORT_REASONS else None
-            if self._absorb_answer_tool_call(response):
+            if self._absorb_answer_tool_call(response, cut_short):
                 cut_short = None  # the answer is whole: the limit cut another call of the turn
 
             # usage
@@ -2245,9 +2331,7 @@ class Agent:
 
             if cut_turns >= MAX_CUT_SHORT_TOOL_TURNS:
                 cut_off = True
-                logger.warning(
-                    f"Agent stopped: its tool calls were cut by the output token limit {cut_turns} turns in a row."
-                )
+                logger.warning(f"Agent stopped: its tool calls were cut short {cut_turns} turns in a row.")
                 break
 
         paused = bool(agent_response.pending_approvals)
@@ -2395,7 +2479,7 @@ class Agent:
 
             agent_response.usage.add(turn_usage)
 
-            answer = self._answer_from_tool_calls(final_tool_calls)
+            answer = self._answer_from_tool_calls(final_tool_calls, cut_short)
             if answer is not None:
                 cut_short = None  # the answer is whole: the limit cut another call of the turn
                 full_content, final_tool_calls = answer, []
@@ -2452,9 +2536,7 @@ class Agent:
 
             if cut_turns >= MAX_CUT_SHORT_TOOL_TURNS:
                 cut_off = True
-                logger.warning(
-                    f"Agent stopped: its tool calls were cut by the output token limit {cut_turns} turns in a row."
-                )
+                logger.warning(f"Agent stopped: its tool calls were cut short {cut_turns} turns in a row.")
                 break
 
         paused = bool(agent_response.pending_approvals)
@@ -2490,10 +2572,15 @@ class Agent:
             )
         agent_response = AgentResponse(agent_id=self.id)
         messages, task = self._run_input(input)
-        tools = await self.aget_all_tools() if self.mcp_servers else None
-        scope = self._run_tool_scope(tools)
-        events = self._arun_stream(agent_response, messages, task, context, approvals)
+        sessions = await self._open_mcp_sessions() if self.mcp_servers else []
+        events = None
         try:
+            # The sessions live in tasks of their own: closing them here is safe even
+            # when a dropped stream is finalized by another task than its consumer's.
+            with self._mcp_sessions_bound(sessions):
+                tools = await self.aget_all_tools() if self.mcp_servers else None
+            scope = self._run_tool_scope(tools, sessions)
+            events = self._arun_stream(agent_response, messages, task, context, approvals)
             while True:
                 with scope():
                     event = await anext(events, None)
@@ -2504,7 +2591,9 @@ class Agent:
             self._interrupt_run(agent_response)
             raise
         finally:
-            await events.aclose()
+            if events is not None:
+                await events.aclose()
+            await self._close_mcp_sessions(sessions)
 
     async def _arun_stream(
         self,
@@ -2600,7 +2689,7 @@ class Agent:
 
             agent_response.usage.add(turn_usage)
 
-            answer = self._answer_from_tool_calls(final_tool_calls)
+            answer = self._answer_from_tool_calls(final_tool_calls, cut_short)
             if answer is not None:
                 cut_short = None  # the answer is whole: the limit cut another call of the turn
                 full_content, final_tool_calls = answer, []
@@ -2660,9 +2749,7 @@ class Agent:
 
             if cut_turns >= MAX_CUT_SHORT_TOOL_TURNS:
                 cut_off = True
-                logger.warning(
-                    f"Agent stopped: its tool calls were cut by the output token limit {cut_turns} turns in a row."
-                )
+                logger.warning(f"Agent stopped: its tool calls were cut short {cut_turns} turns in a row.")
                 break
 
         paused = bool(agent_response.pending_approvals)

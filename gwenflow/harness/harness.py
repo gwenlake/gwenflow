@@ -551,12 +551,14 @@ def _from_environment(value: Any) -> Any:
 
 
 def _mcp_server(server: McpCapability, directory: Path) -> Any:
-    from gwenflow.tools.mcp import MCPServerSse, MCPServerStdio
+    from gwenflow.tools.mcp import MCPServerSse, MCPServerStdio, MCPServerStreamableHttp
 
     if server.url is not None:
         params: Dict[str, Any] = {"url": _from_environment(server.url)}
         if server.headers:
             params["headers"] = _from_environment(server.headers)
+        if server.transport in ("streamable_http", "http"):
+            return MCPServerStreamableHttp(params, name=server.id)
         return MCPServerSse(params, name=server.id)
     params = {"command": server.command, "args": _from_environment(server.args)}
     if server.env:
