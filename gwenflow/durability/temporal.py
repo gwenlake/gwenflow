@@ -33,7 +33,9 @@ from gwenflow.durability.agents import (
 )
 from gwenflow.durability.errors import GwenflowDurabilityError
 from gwenflow.durability.flows import FLOW_NODE_ACTIVITY, flow_node, node_activity_config
+from gwenflow.exceptions import BackgroundResponseTimeoutError
 from gwenflow.flows.flows import Flow, Node
+from gwenflow.llms.base import BackgroundRequest, background_request
 from gwenflow.memory.long_term.toolset import FlushReport, MemoryState
 from gwenflow.stores.files.base import MemoryFile
 from gwenflow.tools import BaseTool, ToolReturn
@@ -63,6 +65,8 @@ _RETRYABLE_CLIENT_STATUSES = {408, 409, 429}
 
 # Without a configured heartbeat timeout, how often a long activity reports it is alive.
 HEARTBEAT_EVERY = 10.0
+
+BACKGROUND_TIMEOUT_MARGIN = timedelta(minutes=5)
 
 
 def _http_status(error: BaseException) -> Optional[int]:
@@ -100,7 +104,7 @@ def _non_retryable_status(error: BaseException) -> Optional[int]:
     return None  # no status (network...), 5xx, 408, 409, 429: Temporal retries it
 
 
-async def _alive(awaitable: Any) -> Any:
+async def _alive(awaitable: Any, details: Callable[[], Tuple[Any, ...]] = tuple) -> Any:
     """Await `awaitable` in an activity, sending heartbeats until it is done.
 
     A model request or a compaction can outlast the heartbeat timeout, and the
@@ -114,7 +118,7 @@ async def _alive(awaitable: Any) -> Any:
     every = timeout.total_seconds() / 3 if timeout else HEARTBEAT_EVERY
     try:
         while not task.done():
-            activity.heartbeat()
+            activity.heartbeat(*details())
             await asyncio.wait({task}, timeout=every)
     except asyncio.CancelledError:
         task.cancel()
@@ -122,10 +126,27 @@ async def _alive(awaitable: Any) -> Any:
     return task.result()
 
 
+def _background_request() -> BackgroundRequest:
+    tracked = BackgroundRequest()
+    if activity.in_activity():
+        details = activity.info().heartbeat_details
+        if details and isinstance(details[0], str):
+            tracked.response_id = details[0]
+        tracked.on_start = lambda response_id: activity.heartbeat(response_id)
+    return tracked
+
+
 async def _model_response(llm: Any, messages: Any) -> Dict[str, Any]:
     """One request to `llm` from an activity: kept alive, and failed at once when rejected."""
+    tracked = _background_request()
+    token = background_request.set(tracked)
     try:
-        response = await _alive(llm.ainvoke(input=messages))
+        response = await _alive(
+            llm.ainvoke(input=messages),
+            details=lambda: (tracked.response_id,) if tracked.response_id else (),
+        )
+    except BackgroundResponseTimeoutError as e:
+        raise ApplicationError(str(e), type=type(e).__name__, non_retryable=True) from e
     except Exception as e:
         status = _non_retryable_status(e)
         if status is None:
@@ -133,6 +154,8 @@ async def _model_response(llm: Any, messages: Any) -> Dict[str, Any]:
         raise ApplicationError(
             f"Model request rejected ({status}): {e}", type=type(_status_error(e)).__name__, non_retryable=True
         ) from e
+    finally:
+        background_request.reset(token)
     return _RESPONSE.dump_python(response, mode="json")
 
 
@@ -216,8 +239,14 @@ class TemporalDurability:
     def _config(self) -> workflow.ActivityConfig:
         return {"retry_policy": DEFAULT_RETRY_POLICY, **self.activity_config}
 
-    def _config_for_model(self) -> workflow.ActivityConfig:
-        return {"retry_policy": DEFAULT_MODEL_RETRY_POLICY, **self.activity_config, **self.model_activity_config}
+    def _config_for_model(self, llm: Any = None) -> workflow.ActivityConfig:
+        config = {"retry_policy": DEFAULT_MODEL_RETRY_POLICY, **self.activity_config, **self.model_activity_config}
+        wait = llm.max_wait_seconds() if llm is not None else None
+        if wait:
+            floor = timedelta(seconds=wait) + BACKGROUND_TIMEOUT_MARGIN
+            if config.get("start_to_close_timeout", floor) < floor:
+                config["start_to_close_timeout"] = floor
+        return config
 
     def _config_for_tool(self, tool_name: str, max_attempts: Optional[int] = None) -> workflow.ActivityConfig:
         # The tool's own attempt count (1 for a tool that requires approval) replaces

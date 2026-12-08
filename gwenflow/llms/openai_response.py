@@ -1,19 +1,28 @@
+import asyncio
 import json
 import os
+import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Any, Dict, Iterator, List, Literal, Optional, Type, Union
 
-from openai import AsyncOpenAI, OpenAI
+from openai import APIConnectionError, AsyncOpenAI, InternalServerError, NotFoundError, OpenAI, RateLimitError
 from pydantic import BaseModel
 
-from gwenflow.llms.base import ChatBase, normalize_finish_reason
+from gwenflow.exceptions import BackgroundResponseTimeoutError
+from gwenflow.llms.base import BackgroundRequest, ChatBase, background_request, normalize_finish_reason
+from gwenflow.logger import logger
 from gwenflow.telemetry import tracer
 from gwenflow.tools import BaseTool
 from gwenflow.types import Message, ModelResponse, RequestUsage, TextContent, ThinkingContent, ToolCall
 from gwenflow.utils import extract_json_str, make_pydantic_schema_strict_json
 
 _FAILURE_EVENTS = ("response.failed", "response.incomplete", "error")
+_PENDING = ("queued", "in_progress")
+_UNFINISHED = ("failed", "incomplete", "cancelled")
+_DISCOUNTED_WINDOWS = ("2h", "8h")
+_DEFAULT_MAX_WAIT = {"soonest": 3600.0, "2h": 3 * 3600.0, "8h": 10 * 3600.0}
+_TRANSIENT_POLL_ERRORS = (APIConnectionError, InternalServerError, RateLimitError)
 
 
 def _cut_short_reason(response: Any) -> Optional[str]:
@@ -33,6 +42,8 @@ def _failure_message(event_type: str, event: Any) -> str:
     if event_type == "response.incomplete":
         details = getattr(response, "incomplete_details", None)
         return f"response incomplete ({getattr(details, 'reason', None) or 'unknown'})"
+    if event_type == "response.cancelled":
+        return f"response cancelled ({getattr(response, 'id', None) or 'unknown'})"
     error = getattr(response, "error", None)
     return f"response failed ({getattr(error, 'code', None) or 'unknown'}): {getattr(error, 'message', '') or ''}"
 
@@ -43,6 +54,11 @@ class ResponseOpenAI(ChatBase):
 
     # model parameters
     background: Optional[bool] = None
+    completion_window: Optional[Literal["soonest", "2h", "8h"]] = None
+    continuation_id: Optional[str] = None
+    poll_interval: float = 2.0
+    max_poll_interval: float = 30.0
+    max_wait: Optional[float] = None
     temperature: Optional[float] = None
     top_p: Optional[float] = None
     max_output_tokens: Optional[int] = None
@@ -66,6 +82,21 @@ class ResponseOpenAI(ChatBase):
     timeout: Optional[Union[float, int]] = None
     max_retries: Optional[int] = None
 
+    def __post_init__(self) -> None:
+        if self.background is False and (self.completion_window or self.continuation_id):
+            raise ValueError("completion_window and continuation_id need background mode: leave background unset.")
+
+    def _is_background(self) -> bool:
+        return bool(self.background or self.completion_window or self.continuation_id)
+
+    def _max_wait(self) -> float:
+        if self.max_wait is not None:
+            return self.max_wait
+        return _DEFAULT_MAX_WAIT[self.completion_window or "soonest"]
+
+    def max_wait_seconds(self) -> Optional[float]:
+        return self._max_wait() if self._is_background() else None
+
     def _get_client_params(self) -> Dict[str, Any]:
         api_key = self.api_key or os.environ.get("OPENAI_API_KEY")
         if api_key is None:
@@ -87,7 +118,8 @@ class ResponseOpenAI(ChatBase):
     @property
     def _model_params(self) -> Dict[str, Any]:
         model_params: Dict[str, Any] = {
-            "background": self.background,
+            "background": True if self._is_background() else self.background,
+            "service_tier": "default" if self.completion_window in _DISCOUNTED_WINDOWS else None,
             "max_output_tokens": self.max_output_tokens,
             "max_tool_calls": self.max_tool_calls,
             "prompt_cache_key": self.prompt_cache_key,
@@ -219,7 +251,115 @@ class ResponseOpenAI(ChatBase):
         payload: Dict[str, Any] = {"model": self.model, "input": input_items, **self._model_params}
         if instructions:
             payload["instructions"] = instructions
+        options = {"completion_window": self.completion_window, "continuation_id": self.continuation_id}
+        options = {k: v for k, v in options.items() if v is not None}
+        if options:
+            payload["extra_body"] = {"background_options": options}
         return payload
+
+    def _check_streamable(self) -> None:
+        if self.completion_window in _DISCOUNTED_WINDOWS:
+            raise ValueError(f"completion_window={self.completion_window!r} cannot be streamed: use invoke or ainvoke.")
+
+    def _tracked(self) -> Optional[BackgroundRequest]:
+        return background_request.get() if self._is_background() else None
+
+    @staticmethod
+    def _resumable(response: Any) -> bool:
+        status = getattr(response, "status", None)
+        return status in _PENDING or status == "completed" or _cut_short_reason(response) is not None
+
+    @staticmethod
+    def _track(tracked: Optional[BackgroundRequest], response: Any) -> None:
+        if tracked is None or getattr(response, "status", None) not in _PENDING:
+            return
+        tracked.response_id = response.id
+        if tracked.on_start is not None:
+            tracked.on_start(response.id)
+
+    def _deadline(self, response: Any) -> float:
+        created_at = getattr(response, "created_at", None)
+        started = created_at if isinstance(created_at, (int, float)) else time.time()
+        return started + self._max_wait()
+
+    def _timeout(self, response: Any) -> BackgroundResponseTimeoutError:
+        return BackgroundResponseTimeoutError(
+            f"Background response {response.id} still {response.status} after {self._max_wait():.0f}s: cancelled"
+        )
+
+    def _start(self, messages: List[Message]) -> Any:
+        client = self.get_client()
+        tracked = self._tracked()
+        if tracked is not None and tracked.response_id:
+            try:
+                response = client.responses.retrieve(tracked.response_id)
+            except NotFoundError:
+                response = None
+            if response is not None and self._resumable(response):
+                logger.info(f"Resuming background response {response.id} ({response.status})")
+                return response
+        response = client.responses.create(**self._build_request(messages))
+        self._track(tracked, response)
+        return response
+
+    async def _astart(self, messages: List[Message]) -> Any:
+        client = self.get_async_client()
+        tracked = self._tracked()
+        if tracked is not None and tracked.response_id:
+            try:
+                response = await client.responses.retrieve(tracked.response_id)
+            except NotFoundError:
+                response = None
+            if response is not None and self._resumable(response):
+                logger.info(f"Resuming background response {response.id} ({response.status})")
+                return response
+        response = await client.responses.create(**self._build_request(messages))
+        self._track(tracked, response)
+        return response
+
+    def _poll(self, response: Any) -> Any:
+        if getattr(response, "status", None) not in _PENDING:
+            return response
+        client = self.get_client()
+        deadline = self._deadline(response)
+        delay = self.poll_interval
+        while response.status in _PENDING:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                try:
+                    client.responses.cancel(response.id)
+                except Exception as e:
+                    logger.warning(f"Could not cancel background response {response.id}: {e}")
+                raise self._timeout(response)
+            time.sleep(min(delay, remaining))
+            delay = min(delay * 2, self.max_poll_interval)
+            try:
+                response = client.responses.retrieve(response.id)
+            except _TRANSIENT_POLL_ERRORS as e:
+                logger.warning(f"Polling background response {response.id} failed, retrying: {e}")
+        return response
+
+    async def _apoll(self, response: Any) -> Any:
+        if getattr(response, "status", None) not in _PENDING:
+            return response
+        client = self.get_async_client()
+        deadline = self._deadline(response)
+        delay = self.poll_interval
+        while response.status in _PENDING:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                try:
+                    await client.responses.cancel(response.id)
+                except Exception as e:
+                    logger.warning(f"Could not cancel background response {response.id}: {e}")
+                raise self._timeout(response)
+            await asyncio.sleep(min(delay, remaining))
+            delay = min(delay * 2, self.max_poll_interval)
+            try:
+                response = await client.responses.retrieve(response.id)
+            except _TRANSIENT_POLL_ERRORS as e:
+                logger.warning(f"Polling background response {response.id} failed, retrying: {e}")
+        return response
 
     def _get_usage(self, usage: Any) -> Optional[RequestUsage]:
         if not usage:
@@ -249,7 +389,9 @@ class ResponseOpenAI(ChatBase):
     def _parse_response(self, response: Any) -> ModelResponse:
         status = getattr(response, "status", None)
         cut_short = _cut_short_reason(response)
-        if status in ("failed", "incomplete") and not cut_short:
+        if status in _PENDING:
+            raise RuntimeError(f"response {getattr(response, 'id', None) or 'unknown'} still {status}")
+        if status in _UNFINISHED and not cut_short:
             raise RuntimeError(_failure_message(f"response.{status}", response))
 
         parts: List[Any] = []
@@ -297,7 +439,9 @@ class ResponseOpenAI(ChatBase):
     def invoke(self, input: Union[str, List[Message], List[Dict[str, str]]]) -> ModelResponse:
         try:
             messages_for_model = self.input_to_message_list(input)
-            response = self.get_client().responses.create(**self._build_request(messages_for_model))
+            response = self._poll(self._start(messages_for_model))
+        except BackgroundResponseTimeoutError:
+            raise
         except Exception as e:
             raise RuntimeError(f"Error in calling openai API: {e}") from e
         return self._parse_response(response)
@@ -306,13 +450,16 @@ class ResponseOpenAI(ChatBase):
     async def ainvoke(self, input: Union[str, List[Message], List[Dict[str, str]]]) -> ModelResponse:
         try:
             messages_for_model = self.input_to_message_list(input)
-            response = await self.get_async_client().responses.create(**self._build_request(messages_for_model))
+            response = await self._apoll(await self._astart(messages_for_model))
+        except BackgroundResponseTimeoutError:
+            raise
         except Exception as e:
             raise RuntimeError(f"Error in calling openai API: {e}") from e
         return self._parse_response(response)
 
     @tracer.llm(name="LLM Stream")
     def stream(self, input: Union[str, List[Message], List[Dict[str, str]]]) -> Iterator[ModelResponse]:
+        self._check_streamable()
         try:
             messages_for_model = self.input_to_message_list(input)
             request = self._build_request(messages_for_model)
@@ -370,6 +517,7 @@ class ResponseOpenAI(ChatBase):
 
     @tracer.llm(name="LLM Async Astream")
     async def astream(self, input: Union[str, List[Message], List[Dict[str, str]]]) -> AsyncIterator[ModelResponse]:
+        self._check_streamable()
         try:
             messages_for_model = self.input_to_message_list(input)
             request = self._build_request(messages_for_model)
