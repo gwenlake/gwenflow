@@ -1,8 +1,9 @@
 import copy
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
+from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterator, List, Optional, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Union
 
 from gwenflow.llms.models import MODELS, ModelInfo
 from gwenflow.logger import logger
@@ -93,6 +94,15 @@ def lookup_model_info(model: str) -> Optional[ModelInfo]:
     return None
 
 
+@dataclass
+class BackgroundRequest:
+    response_id: Optional[str] = None
+    on_start: Optional[Callable[[str], None]] = None
+
+
+background_request: ContextVar[Optional[BackgroundRequest]] = ContextVar("gwenflow_background_request", default=None)
+
+
 @dataclass(kw_only=True)
 class ChatBase(ABC):
     model: str
@@ -156,6 +166,9 @@ class ChatBase(ABC):
 
     def discover_context_window(self) -> Optional[int]:
         """Ask the provider for the model's context window. None if unsupported."""
+        return None
+
+    def max_wait_seconds(self) -> Optional[float]:
         return None
 
     def context_window_info(self) -> ContextWindowInfo:

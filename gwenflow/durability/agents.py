@@ -53,7 +53,7 @@ class _ActivityChat(ChatBase):
             "structured_output": self.response_format is not None,
         }
         data = await workflow.execute_activity(
-            self.durability._activity_name(self.activity), request, **self.durability._config_for_model()
+            self.durability._activity_name(self.activity), request, **self.durability._config_for_model(self.target)
         )
         return _RESPONSE.validate_python(data)
 

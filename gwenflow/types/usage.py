@@ -65,7 +65,10 @@ class AgentUsage(RequestUsage):
     tool_calls: int = 0
     """Number of successful tool calls executed during the run."""
 
-    def add(self, other: RequestUsage | AgentUsage) -> None:
+    def add(self, other: RequestUsage | AgentUsage | None) -> None:
+        if other is None:
+            self.requests += 1
+            return
         if isinstance(other, AgentUsage):
             self.requests += other.requests
             self.tool_calls += other.tool_calls
