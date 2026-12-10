@@ -48,6 +48,7 @@ INTERRUPTED = "gwenflow.interrupted"  # what cut the call short: GeneratorExit, 
 LLM_TOOL_CALLS = "llm.tool_calls"
 LLM_TOOLS_COUNT = "gwenflow.llm.tools.count"  # tools offered to the model
 LLM_TOOLS_SCHEMA_HASH = "gwenflow.llm.tools.schema_hash"  # identifies a toolset without its schema
+LLM_TIME_TO_FIRST_TOKEN_MS = "gwenflow.llm.time_to_first_token_ms"
 ORGANIZATION = "gwenflow.organization"  # tenant the service belongs to
 AGENT_DELEGATED_LLM_REQUESTS = "gwenflow.agent.delegated_llm_requests"
 AGENT_DELEGATED_TOOL_CALLS = "gwenflow.agent.delegated_tool_calls"
