@@ -125,6 +125,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The Gwenlake API moves to `https://api.gwenlake.com`: `ChatGwenlake` defaults to
   `https://api.gwenlake.com/v1`, `GwenlakeEmbeddings` and `GwenlakeReranker` call the same `/v1`. A
   `base_url` given explicitly is untouched.
+- Default model: `gpt-6-luna` for `ChatOpenAI`, `ResponseOpenAI`, the CLI and the `gwenflow.Agent` flow node, in place
+  of `gpt-5-mini` (shut down by OpenAI on 2026-12-11) and `gpt-4o-mini` (shuts down on 2027-01-14). Without
+  `reasoning_effort="none"` it refuses `temperature`.
+- `ChatOpenAI` sends `reasoning_effort="none"` when an agent has tools and the effort is not set, for the models OpenAI
+  refuses otherwise on Chat Completions (`gpt-6-luna`, `gpt-6-sol`, `gpt-6.1-terra`, `gpt-5.6*`). Only on OpenAI's
+  API: Azure, Gwenlake and any other `base_url` get the same request as before.
 - `mistral-large-latest` is described as Mistral Large 4 (1,048,576 tokens, reasoning), which it now points to.
 - `ChatAnthropic` streams up to 128,000 output tokens by default, instead of 32,000, on the Claude models
   missing from its table: Fable and Mythos 5.1 and 5.2, Opus 5 and 5.5, Sonnet 5.5, Haiku 5.5.
@@ -167,6 +173,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `max_tokens` and `max_completion_tokens` work with OpenAI's reasoning models: `ChatOpenAI` sent both as
+  `max_tokens`, which these models refuse.
 - Durable agents (Temporal): activities no longer retry forever. Temporal's default retry
   policy has no limit, so a tool that kept failing blocked the run, and the model never saw
   the error. A tool now gets its own `max_retries` attempts (one if it requires approval),

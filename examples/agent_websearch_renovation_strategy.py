@@ -60,7 +60,7 @@ Do not include any introductory or concluding text, only the JSON outputs of eac
 
 agent = Agent(
     name="Energy Renovation Strategist",
-    llm=ChatOpenAI(model="gpt-4o-mini"),
+    llm=ChatOpenAI(model="gpt-6-luna"),
     instructions=[
         "You analyze data from the top 10 Google search results and the 3 most relevant PDF documents.",
         "You must respect the given JSON structure.",

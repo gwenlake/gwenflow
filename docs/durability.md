@@ -53,7 +53,7 @@ with workflow.unsafe.imports_passed_through():
 
 agent = Agent(
     name="finance",                   # stable: activity names derive from it
-    llm=ChatOpenAI(model="gpt-4o-mini"),
+    llm=ChatOpenAI(model="gpt-6-luna"),
     tools=[Tool(get_exchange_rate)],
     durability=TemporalDurability(),  # one instance per agent
 )

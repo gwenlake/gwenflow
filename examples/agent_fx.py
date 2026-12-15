@@ -22,7 +22,7 @@ def get_exchange_rate(currency_iso: str) -> str:
 tool_get_exchange_rate = Tool(get_exchange_rate)
 
 
-llm = ChatOpenAI(model="gpt-4o-mini")
+llm = ChatOpenAI(model="gpt-6-luna")
 
 agent = Agent(
     name="AgentFX",

@@ -103,6 +103,49 @@ def test_get_reasoning_model_false():
     assert llm.get_reasoning_model() is False
 
 
+def _tool():
+    from gwenflow.tools import Tool
+
+    def get_temperature(city: str) -> str:
+        """Temperature in a city."""
+        return "17"
+
+    return Tool(get_temperature)
+
+
+@pytest.mark.parametrize("model", ["gpt-6-luna", "gpt-6-luna-2026-09-22", "gpt-6.1-terra", "gpt-5.6"])
+def test_tools_turn_reasoning_off_where_openai_requires_it(model, monkeypatch):
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    assert ChatOpenAI(model=model, api_key="fake", tools=[_tool()])._model_params["reasoning_effort"] == "none"
+    # without tools the model keeps its default effort, and an explicit effort is never replaced
+    assert "reasoning_effort" not in ChatOpenAI(model=model, api_key="fake")._model_params
+    llm = ChatOpenAI(model=model, api_key="fake", tools=[_tool()], reasoning_effort="low")
+    assert llm._model_params["reasoning_effort"] == "low"
+
+
+def test_tools_leave_the_effort_alone_elsewhere(monkeypatch):
+    from gwenflow.llms.azure import ChatAzureOpenAI
+
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    for llm in (
+        ChatOpenAI(model="gpt-6.2-sol", api_key="fake", tools=[_tool()]),  # refuses "none"
+        ChatOpenAI(model="gpt-5.4-mini", api_key="fake", tools=[_tool()]),
+        ChatOpenAI(model="openai/gpt-6-luna", api_key="fake", base_url="https://openrouter.ai/api/v1", tools=[_tool()]),
+        ChatAzureOpenAI(model="gpt-6-luna", api_key="fake", tools=[_tool()]),
+    ):
+        assert "reasoning_effort" not in llm._model_params
+
+
+def test_output_limit_is_named_as_the_model_expects(monkeypatch):
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    for limit in ({"max_tokens": 300}, {"max_completion_tokens": 300}):
+        params = ChatOpenAI(model="gpt-6-luna", api_key="fake", **limit)._model_params
+        assert params["max_completion_tokens"] == 300 and "max_tokens" not in params
+        assert ChatOpenAI(model="gpt-4o", api_key="fake", **limit)._model_params["max_tokens"] == 300
+        local = ChatOpenAI(model="gpt-6-luna", api_key="fake", base_url="http://localhost:8000/v1", **limit)
+        assert local._model_params["max_tokens"] == 300
+
+
 def test_gwenlake_clients_call_the_v1_routes():
     from gwenflow.api import Api
     from gwenflow.llms.gwenlake import ChatGwenlake

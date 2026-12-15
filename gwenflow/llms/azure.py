@@ -38,6 +38,9 @@ class ChatAzureOpenAI(ChatOpenAI):
 
         return client_params
 
+    def _calls_openai_api(self) -> bool:
+        return False
+
     def get_client(self) -> AzureOpenAI:
         if self.client:
             return self.client

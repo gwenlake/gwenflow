@@ -20,7 +20,7 @@ class MovieReview(BaseModel):
 agent = Agent(
     name="Movie Critic",
     instructions="You are a film critic. Analyse movies and return structured reviews.",
-    llm=ChatOpenAI(model="gpt-4o-mini"),
+    llm=ChatOpenAI(model="gpt-6-luna"),
     response_model=MovieReview,
 )
 

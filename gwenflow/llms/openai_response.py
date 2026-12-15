@@ -39,7 +39,7 @@ def _failure_message(event_type: str, event: Any) -> str:
 
 @dataclass(kw_only=True)
 class ResponseOpenAI(ChatBase):
-    model: str = "gpt-5-mini"
+    model: str = "gpt-6-luna"
 
     # model parameters
     background: Optional[bool] = None

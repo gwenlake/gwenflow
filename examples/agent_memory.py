@@ -29,7 +29,7 @@ memory.add_message(
     }
 )
 
-agent = Agent(name="Medical assistant", llm=ChatOpenAI(model="gpt-4o-mini"), history=memory)
+agent = Agent(name="Medical assistant", llm=ChatOpenAI(model="gpt-6-luna"), history=memory)
 
 response = agent.run_stream("What were we talking about at first ?")
 for chunk in response:

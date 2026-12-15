@@ -32,7 +32,7 @@ def get_bike_availability(station_name: str = None) -> str:
 tool_get_bike_availability = Tool(get_bike_availability)
 
 
-llm = ChatOpenAI(model="gpt-4o-mini")
+llm = ChatOpenAI(model="gpt-6-luna")
 
 agent = Agent(
     name="Agent City Data",

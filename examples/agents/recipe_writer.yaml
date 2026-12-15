@@ -3,7 +3,7 @@
 
 name: recipe_writer
 description: Writes a recipe for a given dish.
-model: gpt-4o-mini                     # runs on the connection given in code (llm=), else on Gwenlake
+model: gpt-6-luna                      # runs on the connection given in code (llm=), else on Gwenlake
 
 # `{{ name }}` is filled from the `variables` given when the agent is built.
 instructions:
@@ -12,7 +12,7 @@ instructions:
   - Today is {{ date }}. Prefer seasonal ingredients.
 
 model_settings:
-  temperature: 0.3
+  timeout: 120
 
 capabilities:
   - Thinking: {effort: low}            # sets reasoning_effort on the model

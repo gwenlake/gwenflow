@@ -4,7 +4,7 @@ from gwenflow import Agent, ChatOpenAI
 
 dotenv.load_dotenv(override=True)
 
-llm = ChatOpenAI(model="gpt-4o-mini")
+llm = ChatOpenAI(model="gpt-6-luna")
 
 joker = Agent(
     name="Joker",

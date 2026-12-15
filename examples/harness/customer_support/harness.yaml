@@ -4,9 +4,10 @@
 name: customer_support
 version: "1"
 description: Answers customers of Nordic Bikes about their orders and returns.
-model: gpt-4o-mini                   # runs on the connection given in code (llm=), else on Gwenlake
+model: gpt-6-luna                    # runs on the connection given in code (llm=), else on Gwenlake
 
 model_settings:
+  reasoning_effort: none             # gpt-6-luna takes a temperature only without reasoning
   temperature: 0.2
 max_turns: 6                         # at most 6 model turns per run (tool calls included)
 

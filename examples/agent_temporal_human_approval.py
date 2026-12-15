@@ -54,7 +54,7 @@ fx_agent = Agent(
         "You are an FX desk assistant.",
         "Check the current rate before booking any trade, and give the rate you used.",
     ],
-    llm=ChatOpenAI(model="gpt-4o-mini"),
+    llm=ChatOpenAI(model="gpt-6-luna"),
     tools=[Tool(get_exchange_rate), Tool(book_fx_trade, requires_approval=True)],
     durability=TemporalDurability(
         # Per-tool activity options, merged over the defaults (60 s, Temporal's default retries).

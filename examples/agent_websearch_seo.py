@@ -21,7 +21,7 @@ Make sure they’re not competing articles. Split the outline into part 1 and pa
 
 agent = Agent(
     name="SEO-Prompt",
-    llm=ChatOpenAI(model="gpt-4o-mini"),
+    llm=ChatOpenAI(model="gpt-6-luna"),
     instructions=[
         "You are a journalist who writes articles.",
         "You write your articles in markdown",

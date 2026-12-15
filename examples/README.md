@@ -46,7 +46,7 @@ from gwenflow import Agent, ChatOpenAI
 
 agent = Agent(
     name="City Data Agent",
-    llm=ChatOpenAI(model="gpt-5-mini"),
+    llm=ChatOpenAI(model="gpt-6-luna"),
     instructions=[
         "Provide bike data for specified stations.",
         "Respond in JSON format only."
@@ -95,7 +95,7 @@ Split the outline into part 1 and part 2.
 
 agent = Agent(
     name="SEO-Prompt",
-    llm=ChatOpenAI(model="gpt-5-mini"),
+    llm=ChatOpenAI(model="gpt-6-luna"),
     instructions=[
         "You are a content strategist.",
         "Write the content in markdown format.",
@@ -130,7 +130,7 @@ memory.add_messages(messages)
 
 agent = Agent(
     name="Medical Assistant",
-    llm=ChatOpenAI(model="gpt-5-mini"),
+    llm=ChatOpenAI(model="gpt-6-luna"),
     instructions=[
         "Provide medical explanations in simple language.",
         "Maintain context across multiple queries."
@@ -163,7 +163,7 @@ agent = Agent(
         "Use your tools to retrieve up-to-date stock data and news.",
         "Always mention the ticker symbol and the data source date when available.",
     ],
-    llm=ChatOpenAI(model="gpt-4o-mini"),
+    llm=ChatOpenAI(model="gpt-6-luna"),
     tools=[YahooFinanceSearch(), YahooFinanceStock(), YahooFinanceNews()],
 )
 
