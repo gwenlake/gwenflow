@@ -8,6 +8,14 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Model catalog, verified on 2026-12-15. New: `gpt-6.3-astra`, `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6.1-terra`,
+  `gpt-6-cyber`, `gpt-5.6-cyber`, `gpt-5.3-codex`, `gpt-5.1`, `claude-fable-5-2`, `claude-mythos-5-2`,
+  `gemini-4-carbon`, `gemini-4-neon`, `gemini-4-hydrogen`, `gemini-3.7-flash`, `mistral-medium-3-5`,
+  `zai-glm-5-4`, `kimi-k3.1-pro`, `kimi-k3.1-pro-highspeed`, `qwen4-max`, `qwen4-35b-a3b`, `qwen3.7-flash`, `glm-5.4`.
+- Prices in the catalog: `lookup_model_info(model)["pricing"]`, in dollars per million tokens, in the
+  format of `Agent.pricing`. It is the provider's standard rate for a short prompt; long-context and
+  peak-hour rates are noted in `gwenflow/llms/models.py`. The key is missing for models that are shut
+  down or have no first-party rate. gwenflow still computes no cost itself.
 - `MCPServerStreamableHttp` (and `MCPServerStreamableHttpParams`): MCP servers over the Streamable
   HTTP transport, next to `MCPServerSse` and `MCPServerStdio`. In a harness, `- MCP: {url: ...,
   transport: streamable_http}` (or `http`); `sse` stays the default.
@@ -114,6 +122,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- The Gwenlake API moves to `https://api.gwenlake.com`: `ChatGwenlake` defaults to
+  `https://api.gwenlake.com/v1`, `GwenlakeEmbeddings` and `GwenlakeReranker` call the same `/v1`. A
+  `base_url` given explicitly is untouched.
+- `mistral-large-latest` is described as Mistral Large 4 (1,048,576 tokens, reasoning), which it now points to.
+- `ChatAnthropic` streams up to 128,000 output tokens by default, instead of 32,000, on the Claude models
+  missing from its table: Fable and Mythos 5.1 and 5.2, Opus 5 and 5.5, Sonnet 5.5, Haiku 5.5.
 - An agent discovers the tools of its MCP servers when a run starts, on the caller's event loop,
   instead of when it is built: building an agent no longer connects to the servers, and `arun` /
   `arun_stream` work inside a running loop (FastAPI). There, `agent.run()` and `agent.run_stream()`

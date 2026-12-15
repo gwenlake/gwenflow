@@ -384,8 +384,9 @@ class Agent:
     pricing: Optional[Dict[str, float]] = None
     """Optional price grid in dollars per MILLION tokens, e.g.
     {"input": 3.0, "output": 15.0} (optional keys: "cache_read",
-    "cache_write"). Not used by gwenflow itself since slash commands were
-    removed; kept for callers that estimate costs from `total_usage`."""
+    "cache_write"), the format of `lookup_model_info(model)["pricing"]`. Not
+    used by gwenflow itself since slash commands were removed; kept for
+    callers that estimate costs from `total_usage`."""
 
     delegation_usage: AgentUsage = field(default_factory=AgentUsage)
     """Cumulative usage of team handoffs (sub-agent runs). Informational
