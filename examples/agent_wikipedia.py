@@ -12,7 +12,7 @@ agent = Agent(
         "Use Wikipedia for factual background and DuckDuckGo for recent information.",
         "Cite your sources briefly in your answer.",
     ],
-    llm=ChatOpenAI(model="gpt-4o-mini"),
+    llm=ChatOpenAI(model="gpt-6-luna"),
     tools=[WikipediaTool(), DuckDuckGoSearchTool()],
 )
 

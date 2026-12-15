@@ -8,7 +8,7 @@ dotenv.load_dotenv(override=True)
 agent = Agent(
     name="File Assistant",
     instructions="You manage the user's workspace files.",
-    llm=ChatOpenAI(model="gpt-4o-mini"),
+    llm=ChatOpenAI(model="gpt-6-luna"),
 )
 
 

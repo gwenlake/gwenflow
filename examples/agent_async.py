@@ -21,7 +21,7 @@ async def main():
     agent = Agent(
         name="Research Assistant",
         instructions="Answer questions concisely using your tools when needed.",
-        llm=ChatOpenAI(model="gpt-4o-mini"),
+        llm=ChatOpenAI(model="gpt-6-luna"),
         tools=[DuckDuckGoSearchTool(), WikipediaTool()],
     )
 

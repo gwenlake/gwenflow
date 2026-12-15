@@ -24,16 +24,24 @@ from gwenflow.types import (
 from gwenflow.utils import extract_json_str
 
 MAX_OUTPUT_TOKENS: Dict[str, int] = {
+    "claude-fable-5-2": 128000,
+    "claude-fable-5-1": 128000,
     "claude-fable-5": 128000,
+    "claude-mythos-5-2": 128000,
+    "claude-mythos-5-1": 128000,
     "claude-mythos-5": 128000,
+    "claude-opus-5-5": 128000,
+    "claude-opus-5": 128000,
     "claude-opus-4-8": 128000,
     "claude-opus-4-7": 128000,
     "claude-opus-4-6": 128000,
     "claude-opus-4-5": 64000,
     "claude-opus-4-1": 32000,
+    "claude-sonnet-5-5": 128000,
     "claude-sonnet-5": 128000,
     "claude-sonnet-4-6": 128000,
     "claude-sonnet-4-5": 64000,
+    "claude-haiku-5-5": 128000,
     "claude-haiku-4-5": 64000,
     "claude-haiku-4-5-20251001": 64000,
 }

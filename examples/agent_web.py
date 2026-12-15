@@ -7,7 +7,7 @@ dotenv.load_dotenv(override=True)
 
 agent = Agent(
     name="Website explorer",
-    llm=ChatOpenAI(model="gpt-4o-mini"),
+    llm=ChatOpenAI(model="gpt-6-luna"),
     tools=[WebsiteReaderTool(), PDFReaderTool()],
 )
 

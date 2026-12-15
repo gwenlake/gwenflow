@@ -34,7 +34,7 @@ chef = Agent.from_file(
     "examples/agents/recipe_writer.yaml",
     llm=ChatOpenAI(),
     variables={"servings": 2, "diet": "vegan"},
-    model_settings={"temperature": 0.9},
+    model_settings={"reasoning_effort": "medium"},
 )
 print()
 print(chef.run("A dessert with chocolate.").parsed.title)

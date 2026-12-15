@@ -17,7 +17,7 @@ NOTES = "/memories/thread/demo/NOTES.md"
 
 
 async def main():
-    llm = ChatOpenAI(model="gpt-4o-mini")
+    llm = ChatOpenAI(model="gpt-6-luna")
     store = LocalFileMemoryStore("./memory")
     question = "Remember that I want answers as bullet points. Also, the Orion project slips to April."
 

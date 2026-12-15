@@ -45,7 +45,7 @@ pip install -U git+https://github.com/gwenlake/gwenflow.git@main
 ```python
 from gwenflow import ChatOpenAI
 
-llm = ChatOpenAI(model="gpt-5-mini")
+llm = ChatOpenAI(model="gpt-6-luna")
 response = llm.invoke("Describe Argentina in one sentence.")
 print(response.text)
 ```
@@ -60,7 +60,7 @@ from gwenflow import (
     ChatDeepSeek, ChatOllama, ChatAzureOpenAI, ChatGwenlake,
 )
 
-openai_llm    = ChatOpenAI(model="gpt-5-mini")
+openai_llm    = ChatOpenAI(model="gpt-6-luna")
 anthropic_llm = ChatAnthropic(model="claude-sonnet-4-6")
 google_llm    = ChatGoogle(model="gemini-2.5-flash")
 mistral_llm   = ChatMistral(model="mistral-small-2603")
@@ -78,7 +78,7 @@ from gwenflow import ChatAnthropic, ChatGoogle, ChatOpenAI
 from gwenflow.llms.openai_response import ResponseOpenAI
 
 # OpenAI Responses API
-llm = ResponseOpenAI(model="gpt-5-mini", reasoning_effort="medium", reasoning_summary="auto")
+llm = ResponseOpenAI(model="gpt-6-luna", reasoning_effort="medium", reasoning_summary="auto")
 
 # Anthropic extended thinking
 llm = ChatAnthropic(model="claude-opus-4-5", thinking={"type": "enabled", "budget_tokens": 1024})
@@ -90,6 +90,8 @@ response = llm.invoke("If a train leaves Paris at 9:00 going 120 km/h ...")
 print("Reasoning:", response.thinking)
 print("Answer:", response.text)
 ```
+
+On Chat Completions (`ChatOpenAI`), OpenAI serves tools to `gpt-6-luna`, `gpt-6-sol`, `gpt-6.1-terra` and `gpt-5.6*` without reasoning only: `ChatOpenAI` then sends `reasoning_effort="none"` when you did not set it. Use `ResponseOpenAI` for an agent that reasons and calls tools; it is also the only way to give tools to `gpt-6-astra`, `gpt-6.1-sol`, `gpt-6.2-*` and `gpt-6.3-astra`.
 
 For local models that emit `<think>...</think>` inline (qwen3, deepseek-r1 distills, gemma3), `ChatOllama` extracts them automatically into `ThinkingContent` parts.
 
@@ -109,7 +111,7 @@ msg = Message(role="user", content=[
     # Or: ImageContent.from_bytes(png_bytes, media_type="image/png")
 ])
 
-llm = ChatOpenAI(model="gpt-4o-mini")
+llm = ChatOpenAI(model="gpt-6-luna")
 response = llm.invoke([msg])
 print(response.text)
 
@@ -147,7 +149,7 @@ agent = Agent(
         "Help users with exchange rates and stock prices.",
         "Answer in one sentence and mention the date if available.",
     ],
-    llm=ChatOpenAI(model="gpt-5-mini"),
+    llm=ChatOpenAI(model="gpt-6-luna"),
 )
 
 
@@ -183,7 +185,7 @@ from gwenflow import Tool
 
 agent = Agent(
     name="Finance Agent",
-    llm=ChatOpenAI(model="gpt-5-mini"),
+    llm=ChatOpenAI(model="gpt-6-luna"),
     tools=[Tool(get_exchange_rate)],
 )
 ```
@@ -219,7 +221,7 @@ from gwenflow.tools import WikipediaTool
 agent = Agent(
     name="Research Assistant",
     instructions=["Answer questions concisely using your tools when needed."],
-    llm=ChatOpenAI(model="gpt-5-mini"),
+    llm=ChatOpenAI(model="gpt-6-luna"),
     tools=[WikipediaTool()],
 )
 
@@ -236,7 +238,7 @@ from gwenflow import Agent, ChatOpenAI
 from gwenflow.tools import MCPServerStreamableHttp
 
 docs = MCPServerStreamableHttp({"url": "https://mcp.example.com/mcp", "headers": {"Authorization": "Bearer ..."}})
-agent = Agent(llm=ChatOpenAI(model="gpt-5-mini"), mcp_servers=[docs])
+agent = Agent(llm=ChatOpenAI(model="gpt-6-luna"), mcp_servers=[docs])
 
 response = agent.run("What does the documentation say about refunds?")
 ```
@@ -258,7 +260,7 @@ docs = MCPServerStreamableHttp(
 @app.post("/chat")
 async def chat(question: str, token: str = Depends(user_token)):
     current_token.set(token)
-    agent = Agent(llm=ChatOpenAI(model="gpt-5-mini"), mcp_servers=[docs])
+    agent = Agent(llm=ChatOpenAI(model="gpt-6-luna"), mcp_servers=[docs])
     return (await agent.arun(question)).content
 ```
 
@@ -339,7 +341,7 @@ from gwenflow import ChatOpenAI
 from gwenflow.agents import CodingAgent
 
 agent = CodingAgent(
-    llm=ChatOpenAI(model="gpt-5-mini"),
+    llm=ChatOpenAI(model="gpt-6-luna"),
     base_dir="./my_project",
 )
 
@@ -376,7 +378,7 @@ class MovieReview(BaseModel):
 agent = Agent(
     name="Movie Critic",
     instructions="You are a film critic. Analyse movies and return structured reviews.",
-    llm=ChatOpenAI(model="gpt-5-mini"),
+    llm=ChatOpenAI(model="gpt-6-luna"),
     response_model=MovieReview,
 )
 
@@ -401,7 +403,7 @@ async def main():
     agent = Agent(
         name="Research Assistant",
         instructions="Answer questions concisely using your tools when needed.",
-        llm=ChatOpenAI(model="gpt-5-mini"),
+        llm=ChatOpenAI(model="gpt-6-luna"),
         tools=[WikipediaTool()],
     )
 
@@ -437,7 +439,7 @@ from gwenflow.skills import SkillsDirectory
 skills = SkillsDirectory("./my_skills")
 agent = Agent(
     name="Assistant",
-    llm=ChatOpenAI(model="gpt-5-mini"),
+    llm=ChatOpenAI(model="gpt-6-luna"),
     skills=skills.skills,
 )
 print(agent.run("What's the weather like in Paris?").content)
@@ -522,14 +524,14 @@ def get_population(city: str) -> str:
 weather_agent = Agent(
     name="weather_agent",
     description="Knows the current weather in any city.",
-    llm=ChatOpenAI(model="gpt-5-mini"),
+    llm=ChatOpenAI(model="gpt-6-luna"),
     tools=[Tool(get_weather)],
 )
 
 demographics_agent = Agent(
     name="demographics_agent",
     description="Knows the population of cities.",
-    llm=ChatOpenAI(model="gpt-5-mini"),
+    llm=ChatOpenAI(model="gpt-6-luna"),
     tools=[Tool(get_population)],
 )
 
@@ -540,7 +542,7 @@ orchestrator = Agent(
         "Delegate sub-tasks to the right teammate via the ask_* tools.",
         "Then synthesise a final answer for the user.",
     ],
-    llm=ChatOpenAI(model="gpt-5-mini"),
+    llm=ChatOpenAI(model="gpt-6-luna"),
     team=[weather_agent, demographics_agent],
 )
 
@@ -563,7 +565,7 @@ Chain agents together in a DAG. Each node receives the output of its upstream no
 ```python
 from gwenflow import Agent, ChatOpenAI
 
-llm = ChatOpenAI(model="gpt-5-mini")
+llm = ChatOpenAI(model="gpt-6-luna")
 
 joker = Agent(
     name="Joker",
@@ -600,7 +602,7 @@ nodes:
   - name: summarize
     type: gwenflow.Agent
     parameters:
-      model: openai/gpt-5-mini
+      model: openai/gpt-6-luna
       instructions: You are a tech journalist who writes concise summaries.
       task: "Here are today's top Hacker News story IDs:\n\n{fetch_news}\n\nWhat topics are trending?"
 
@@ -765,7 +767,7 @@ from gwenflow import Agent, ChatOpenAI, Telemetry
 # One line enables OTLP export. Defaults to http://localhost:4318 (OTLP/HTTP).
 Telemetry(organization="gwenflow")
 
-agent = Agent(name="Researcher", llm=ChatOpenAI(model="gpt-4o-mini"))
+agent = Agent(name="Researcher", llm=ChatOpenAI(model="gpt-6-luna"))
 agent.run("What is the capital of France?")
 ```
 

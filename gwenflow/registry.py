@@ -33,7 +33,7 @@ TOOLS: dict[str, tuple[str, str]] = {
     "yahoo-screen": ("gwenflow.tools.yahoofinance", "YahooFinanceScreen"),
 }
 
-DEFAULT_MODEL = "openai/gpt-4o-mini"
+DEFAULT_MODEL = "openai/gpt-6-luna"
 
 
 def _load(entry: tuple[str, str]) -> Any:

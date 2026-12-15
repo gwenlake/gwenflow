@@ -5,13 +5,14 @@ import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Type, Union
+from urllib.parse import urlparse
 
 from openai import AsyncOpenAI, OpenAI
 from openai.types.chat import ChatCompletion, ChatCompletionChunk
 from openai.types.chat.chat_completion_chunk import ChoiceDelta
 from pydantic import BaseModel
 
-from gwenflow.llms.base import ChatBase, normalize_finish_reason
+from gwenflow.llms.base import ChatBase, normalize_finish_reason, normalize_model_name
 from gwenflow.logger import logger
 from gwenflow.telemetry import tracer
 from gwenflow.tools import BaseTool
@@ -275,9 +276,17 @@ def response_to_openai_dict(response: ModelResponse) -> Dict[str, Any]:
     return completion
 
 
+# Models that take function tools on OpenAI's Chat Completions only with `reasoning_effort="none"`
+# (400 otherwise, their default being "medium"). The ones that refuse "none" as well (gpt-6-astra,
+# gpt-6.1-sol, gpt-6.2-*, gpt-6.3-astra) take tools on the Responses API only: `ResponseOpenAI`.
+_TOOLS_WITHOUT_REASONING = re.compile(
+    r"(gpt-5\.6(-sol|-terra|-luna)?|gpt-6-sol|gpt-6-luna|gpt-6\.1-terra)(-\d{4}-\d{2}-\d{2})?"
+)
+
+
 @dataclass(kw_only=True)
 class ChatOpenAI(ChatBase):
-    model: str = "gpt-5-mini"
+    model: str = "gpt-6-luna"
 
     # model parameters
     temperature: Optional[float] = None
@@ -297,7 +306,9 @@ class ChatOpenAI(ChatBase):
 
     # reasoning / thinking
     reasoning_effort: Optional[str] = None
-    """For gpt-5 / o-series reasoning models: 'minimal' | 'low' | 'medium' | 'high'."""
+    """For reasoning models: 'none' | 'low' | 'medium' | 'high'... (the levels depend on the model).
+    Left to None with tools, it is sent as 'none' to the models OpenAI's Chat Completions only serves
+    tools with that way (gpt-6-luna, gpt-5.6...); use `ResponseOpenAI` to have both."""
 
     extract_think_tags: bool = False
     """If True, extract inline <think>...</think> blocks from content into thinking parts.
@@ -342,6 +353,12 @@ class ChatOpenAI(ChatBase):
 
         return client_params
 
+    def _calls_openai_api(self) -> bool:
+        """Whether requests go to OpenAI itself, not to a compatible server, a router or a gateway."""
+        client = self.client or self.async_client
+        url = client.base_url if client is not None else self.base_url or os.environ.get("OPENAI_BASE_URL")
+        return not url or (urlparse(str(url)).hostname or "").endswith("api.openai.com")
+
     @property
     def _model_params(self) -> Dict[str, Any]:
         model_params = {
@@ -363,6 +380,16 @@ class ChatOpenAI(ChatBase):
         if self.tools and self.tool_type == "fncall":
             model_params["tools"] = [self._tool_to_openai(tool) for tool in self.tools]
             model_params["tool_choice"] = self.tool_choice or "auto"
+            if (
+                self.reasoning_effort is None
+                and _TOOLS_WITHOUT_REASONING.fullmatch(normalize_model_name(self.model))
+                and self._calls_openai_api()
+            ):
+                model_params["reasoning_effort"] = "none"
+
+        if model_params["max_tokens"] and self.get_reasoning_model() and self._calls_openai_api():
+            # OpenAI's reasoning models refuse `max_tokens`
+            model_params["max_completion_tokens"] = model_params.pop("max_tokens")
 
         if self.response_format:
             if isinstance(self.response_format, type) and issubclass(self.response_format, BaseModel):

@@ -12,7 +12,7 @@ agent = Agent(
         "Use your tools to retrieve up-to-date stock data and news.",
         "Always mention the ticker symbol and the data source date when available.",
     ],
-    llm=ChatOpenAI(model="gpt-4o-mini"),
+    llm=ChatOpenAI(model="gpt-6-luna"),
     tools=[YahooFinanceSearch(), YahooFinanceStock(), YahooFinanceNews()],
 )
 
