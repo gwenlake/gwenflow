@@ -27,3 +27,11 @@ class UserError(GwenflowException):
 
     def __init__(self, message: str):
         self.message = message
+
+
+class BackgroundResponseTimeoutError(GwenflowException, TimeoutError):
+    message: str
+
+    def __init__(self, message: str):
+        super().__init__(message)
+        self.message = message

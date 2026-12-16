@@ -76,7 +76,7 @@ def test_agent_default_llm_is_openai():
 
     agent = Agent()
     assert isinstance(agent.llm, ChatOpenAI)
-    assert agent.llm.model == "gpt-5-mini"
+    assert agent.llm.model == "gpt-6-luna"
 
 
 def test_agent_history_initialized():

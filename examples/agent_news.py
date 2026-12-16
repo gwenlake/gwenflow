@@ -10,7 +10,7 @@ dotenv.load_dotenv(override=True)
 
 agent = Agent(
     name="News",
-    llm=ChatOpenAI(model="gpt-4o-mini"),
+    llm=ChatOpenAI(model="gpt-6-luna"),
     tools=[DuckDuckGoNewsTool(), WebsiteReaderTool()],
     instructions="If you get a list of web links, systematically scrape the content of all the linked websites to extract detailed information about the topic.",
 )

@@ -45,7 +45,7 @@ def search_cult_movies(topic: str) -> str:
 tool_books = Tool(search_best_books)
 tool_movies = Tool(search_cult_movies)
 
-llm = ChatOpenAI(model="gpt-4o-mini")
+llm = ChatOpenAI(model="gpt-6-luna")
 
 agent_libraire = Agent(
     name="Libraire",

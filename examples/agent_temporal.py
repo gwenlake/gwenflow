@@ -33,7 +33,7 @@ def get_exchange_rate(currency_iso: str) -> str:
 agent = Agent(
     name="fx",
     instructions="Answer in one sentence and mention the date of the rate.",
-    llm=ChatOpenAI(model="gpt-4o-mini"),
+    llm=ChatOpenAI(model="gpt-6-luna"),
     tools=[Tool(get_exchange_rate)],
     durability=TemporalDurability(),
 )

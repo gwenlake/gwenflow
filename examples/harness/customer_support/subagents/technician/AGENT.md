@@ -1,6 +1,6 @@
 ---
 description: Diagnoses a malfunction on a Nordic Bikes e-bike and says what the customer should do.
-model_settings: {temperature: 0}
+model_settings: {reasoning_effort: none, temperature: 0}
 max_turns: 3
 ---
 <!-- A team member: the support agent gets an `ask_technician` tool. The body is its instructions. -->

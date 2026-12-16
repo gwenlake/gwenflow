@@ -11,7 +11,7 @@ Telemetry()
 
 
 async def main():
-    llm = ChatOpenAI(model="gpt-4o-mini")
+    llm = ChatOpenAI(model="gpt-6-luna")
     agent = Agent(name="Football expert", llm=llm, tools=[TavilyWebSearchTool()])
 
     with tracer.session(session_id="Match result"):

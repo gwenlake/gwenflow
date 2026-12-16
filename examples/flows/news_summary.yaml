@@ -10,7 +10,7 @@ nodes:
   - name: summarize
     type: gwenflow.Agent
     parameters:
-      model: openai/gpt-4o-mini
+      model: openai/gpt-6-luna
       instructions: You are a tech journalist who writes concise summaries.
       task: "Here are the IDs of the top Hacker News stories today:\n\n{fetch_news}\n\nDescribe what kinds of stories are trending based on these IDs and any patterns you notice."
 
