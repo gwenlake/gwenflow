@@ -2,6 +2,7 @@ import contextvars
 import functools
 import inspect
 import json
+import time
 from contextlib import contextmanager
 from typing import Any, Callable
 
@@ -103,6 +104,16 @@ def _update_stream_state(chunk: Any, content: str, tool_calls: Any) -> tuple[str
     if getattr(chunk, "tool_calls", None):
         tool_calls = chunk.tool_calls
     return content, tool_calls
+
+
+def _carries_usage(chunk: Any) -> bool:
+    usage = getattr(chunk, "usage", None)
+    counts = (getattr(usage, "input_tokens", None), getattr(usage, "output_tokens", None))
+    return any(isinstance(count, int) and count > 0 for count in counts)
+
+
+def _carries_output(chunk: Any) -> bool:
+    return any(getattr(chunk, key, None) for key in ("content", "thinking", "tool_calls"))
 
 
 def _is_run_result(chunk: Any) -> bool:
@@ -219,8 +230,17 @@ class DecoratorTracer:
         except Exception as e:
             logger.debug(f"Telemetry failed to record span inputs: {e}")
 
+    def _record_time_to_first_token(self, span, started: float) -> None:
+        span.set_attribute(sc.LLM_TIME_TO_FIRST_TOKEN_MS, (time.perf_counter() - started) * 1000)
+
     def _record_finish(
-        self, span, kind_name: str, result: Any, content: Any = _UNSET, tool_calls: Any = _UNSET
+        self,
+        span,
+        kind_name: str,
+        result: Any,
+        content: Any = _UNSET,
+        tool_calls: Any = _UNSET,
+        usage_source: Any = _UNSET,
     ) -> None:
         """Record outputs without ever masking a call that already succeeded.
 
@@ -232,28 +252,30 @@ class DecoratorTracer:
                 content = getattr(result, "content", "") or ""
             if tool_calls is _UNSET:
                 tool_calls = getattr(result, "tool_calls", None)
-            self._finalize(span, kind_name, result, content, tool_calls)
+            if usage_source is _UNSET:
+                usage_source = result
+            self._finalize(span, kind_name, result, content, tool_calls, usage_source)
         except Exception as e:
             logger.debug(f"Telemetry failed to record span outputs: {e}")
 
-    def _finalize(self, span, kind_name: str, result_for_usage: Any, content: str, tool_calls: Any) -> None:
+    def _finalize(self, span, kind_name: str, result: Any, content: str, tool_calls: Any, usage_source: Any) -> None:
         if kind_name == "LLM":
             if should_report_llm_usage():
-                capture_llm_usage(span, result_for_usage)
-            capture_finish_reason(span, result_for_usage)
+                capture_llm_usage(span, usage_source)
+            capture_finish_reason(span, result)
         elif kind_name == "AGENT":
-            capture_agent_usage(span, result_for_usage)
-            capture_agent_finish_reason(span, result_for_usage)
+            capture_agent_usage(span, result)
+            capture_agent_finish_reason(span, result)
         elif kind_name == "RETRIEVER":
-            record_documents(span, sc.RETRIEVAL_DOCUMENTS, result_for_usage)
+            record_documents(span, sc.RETRIEVAL_DOCUMENTS, result)
             return
         elif kind_name == "RERANKER":
-            record_documents(span, sc.RERANKING_OUTPUT_DOCUMENTS, result_for_usage)
+            record_documents(span, sc.RERANKING_OUTPUT_DOCUMENTS, result)
             return
         elif kind_name == "EMBEDDING":
             return
         tc_json = capture_tool_calls(span, tool_calls)
-        record_outputs(span, content, tc_json, result_for_usage)
+        record_outputs(span, content, tc_json, result)
 
     def _ok(self, span) -> None:
         from opentelemetry.trace import StatusCode
@@ -373,6 +395,7 @@ class DecoratorTracer:
                     from opentelemetry import trace
 
                     span = self._get_tracer().start_span(make_name(instance))
+                    started = time.perf_counter()
                     ctx = trace.set_span_in_context(span)
                     token = otel_context.attach(ctx)
                     try:
@@ -381,7 +404,8 @@ class DecoratorTracer:
                         otel_context.detach(token)
 
                     agen = func(instance, *args, **kwargs)
-                    content, tool_calls, last = "", None, None
+                    content, tool_calls, last, usage_chunk = "", None, None, None
+                    awaiting_first_token = kind_name == "LLM"
                     try:
                         while True:
                             token = otel_context.attach(ctx)
@@ -392,9 +416,16 @@ class DecoratorTracer:
                             finally:
                                 otel_context.detach(token)
                             last = chunk
+                            if _carries_usage(chunk):
+                                usage_chunk = chunk
+                            if awaiting_first_token and _carries_output(chunk):
+                                awaiting_first_token = False
+                                self._record_time_to_first_token(span, started)
                             content, tool_calls = _update_stream_state(chunk, content, tool_calls)
                             yield chunk
-                        self._record_finish(span, kind_name, last, _final_content(last, content), tool_calls)
+                        self._record_finish(
+                            span, kind_name, last, _final_content(last, content), tool_calls, usage_chunk
+                        )
                         self._ok(span)
                     except Exception as e:
                         self._error(span, e)
@@ -456,6 +487,7 @@ class DecoratorTracer:
                     from opentelemetry import trace
 
                     span = self._get_tracer().start_span(make_name(instance))
+                    started = time.perf_counter()
                     ctx = trace.set_span_in_context(span)
                     token = otel_context.attach(ctx)
                     try:
@@ -464,7 +496,8 @@ class DecoratorTracer:
                         otel_context.detach(token)
 
                     gen = func(instance, *args, **kwargs)
-                    content, tool_calls, last = "", None, None
+                    content, tool_calls, last, usage_chunk = "", None, None, None
+                    awaiting_first_token = kind_name == "LLM"
                     try:
                         while True:
                             token = otel_context.attach(ctx)
@@ -475,9 +508,16 @@ class DecoratorTracer:
                             finally:
                                 otel_context.detach(token)
                             last = chunk
+                            if _carries_usage(chunk):
+                                usage_chunk = chunk
+                            if awaiting_first_token and _carries_output(chunk):
+                                awaiting_first_token = False
+                                self._record_time_to_first_token(span, started)
                             content, tool_calls = _update_stream_state(chunk, content, tool_calls)
                             yield chunk
-                        self._record_finish(span, kind_name, last, _final_content(last, content), tool_calls)
+                        self._record_finish(
+                            span, kind_name, last, _final_content(last, content), tool_calls, usage_chunk
+                        )
                         self._ok(span)
                     except Exception as e:
                         self._error(span, e)
