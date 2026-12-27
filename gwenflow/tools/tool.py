@@ -11,8 +11,9 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Iterator
 
 from pydantic import BaseModel
-from tenacity import RetryError, retry, stop_after_attempt, wait_exponential
+from tenacity import RetryError, retry, retry_if_not_exception_type, stop_after_attempt, wait_exponential
 
+from gwenflow.exceptions import ModelRetry
 from gwenflow.logger import logger
 from gwenflow.types.run_context import RunContext, context_parameter
 
@@ -232,9 +233,10 @@ class BaseTool(ABC):
     def _with_context(self, function: Callable[..., Any]) -> Callable[..., Any]:
         """`function`, given the run context when the tool takes one.
 
-        The context is rebuilt on each attempt, so that `retry` counts them. A
-        tool called outside an agent gets the context passed by its caller, or
-        an empty one.
+        The context is rebuilt on each attempt, so that `retry` counts them, on
+        top of the times the tool already sent the model back to work in this
+        run (`ModelRetry`). A tool called outside an agent gets the context
+        passed by its caller, or an empty one.
         """
         name = self._context_param
         if name is None:
@@ -245,7 +247,7 @@ class BaseTool(ABC):
         def arguments(kwargs: dict[str, Any]) -> dict[str, Any]:
             given = kwargs.get(name)
             context = bound or (given if isinstance(given, RunContext) else RunContext(tool_name=self.name))
-            return {**kwargs, name: replace(context, retry=next(attempts))}
+            return {**kwargs, name: replace(context, retry=context.retry + next(attempts))}
 
         if inspect.iscoroutinefunction(function):
 
@@ -297,6 +299,7 @@ class BaseTool(ABC):
         _retry = retry(
             stop=stop_after_attempt(attempts),
             wait=wait_exponential(multiplier=1, min=1, max=10),
+            retry=retry_if_not_exception_type(ModelRetry),  # a request to the model, not a failure to retry
             reraise=True,
         )
         try:
@@ -316,6 +319,7 @@ class BaseTool(ABC):
         _retry = retry(
             stop=stop_after_attempt(attempts),
             wait=wait_exponential(multiplier=1, min=1, max=10),
+            retry=retry_if_not_exception_type(ModelRetry),  # a request to the model, not a failure to retry
             reraise=True,
         )
         try:

@@ -12,6 +12,7 @@ from temporalio import workflow
 
 from gwenflow.durability.context import context_request
 from gwenflow.durability.errors import GwenflowDurabilityError
+from gwenflow.exceptions import ModelRetry
 from gwenflow.llms.base import ChatBase
 from gwenflow.tools import BaseTool, ToolReturn
 from gwenflow.tools.tool import current_run_context
@@ -21,6 +22,9 @@ if TYPE_CHECKING:
     from gwenflow.durability.temporal import TemporalDurability
 
 _RESPONSE = TypeAdapter(ModelResponse)
+
+MODEL_RETRY_RESULT = "gwenflow_model_retry"
+"""Key of the result of a `call_tool` activity whose tool raised `ModelRetry`."""
 
 
 @dataclass(kw_only=True)
@@ -131,6 +135,8 @@ class _ActivityTool(BaseTool):
             request,
             **self.durability._config_for_tool(self.name, self._max_attempts()),
         )
+        if isinstance(result, dict) and MODEL_RETRY_RESULT in result:
+            raise ModelRetry(result[MODEL_RETRY_RESULT])
         if isinstance(result, dict):  # a `ToolReturn`; any other result is text
             return ToolReturn(**result)
         return result

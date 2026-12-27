@@ -71,7 +71,8 @@ async def activity_context(
     """The context of a tool call, rebuilt in the activity that runs it.
 
     `deps` is what `deps_factory` makes of the value sent by the workflow, or
-    that value itself. `retry` follows the attempts of the activity.
+    that value itself. `retry` follows the attempts of the activity, on top of
+    the count the workflow sends (the calls that ended with `ModelRetry`).
     """
     deps = request.get("deps")
     if deps_factory is not None:
@@ -87,6 +88,6 @@ async def activity_context(
         usage=_UnavailableUsage(),
         tool_name=request.get("tool_name"),
         tool_call_id=request.get("tool_call_id"),
-        retry=max(attempt - 1, 0),
+        retry=(request.get("retry") or 0) + max(attempt - 1, 0),
         run_id=request.get("run_id"),
     )

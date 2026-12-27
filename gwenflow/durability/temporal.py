@@ -25,6 +25,7 @@ from temporalio.exceptions import ApplicationError
 
 from gwenflow.durability.agents import (
     _RESPONSE,
+    MODEL_RETRY_RESULT,
     _ActivityChat,
     _ActivityTool,
     _MemoryTool,
@@ -34,7 +35,7 @@ from gwenflow.durability.agents import (
 from gwenflow.durability.context import activity_context
 from gwenflow.durability.errors import GwenflowDurabilityError
 from gwenflow.durability.flows import FLOW_NODE_ACTIVITY, flow_node, node_activity_config
-from gwenflow.exceptions import BackgroundResponseTimeoutError
+from gwenflow.exceptions import BackgroundResponseTimeoutError, ModelRetry
 from gwenflow.flows.flows import Flow, Node
 from gwenflow.llms.base import BackgroundRequest, background_request
 from gwenflow.memory.long_term.toolset import FlushReport, MemoryState
@@ -223,7 +224,12 @@ class TemporalDurability:
         if agent is None or isinstance(agent, Flow):
             return
         problems = []
-        unsupported = [label for label, present in (("team", agent.team), ("subagents", agent.subagents)) if present]
+        options = (
+            ("team", agent.team),
+            ("subagents", agent.subagents),
+            ("output_validators", agent.output_validators),
+        )
+        unsupported = [label for label, present in options if present]
         if unsupported:
             problems.append(f"not supported yet with Temporal: {', '.join(unsupported)}")
         server_names = [server.name for server in agent.mcp_servers]
@@ -316,7 +322,11 @@ class TemporalDurability:
                 context = await activity_context(request["context"], durability.deps_factory, activity.info().attempt)
                 arguments = {**arguments, tool._context_param: context}
             # A single attempt: retries belong to Temporal, not to tenacity inside the activity.
-            result = tool._cast_result(await asyncio.to_thread(tool._run, **arguments))
+            try:
+                result = tool._cast_result(await asyncio.to_thread(tool._run, **arguments))
+            except ModelRetry as retry:
+                # Not a failure: the activity completes, and the workflow gives the message to the model.
+                return {MODEL_RETRY_RESULT: retry.message}
             if isinstance(result, ToolReturn):
                 # Its metadata must be serializable by the workflow's data converter.
                 return {"return_value": result.return_value, "metadata": result.metadata}

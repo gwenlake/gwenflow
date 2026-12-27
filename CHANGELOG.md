@@ -16,6 +16,17 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `retry` (the attempt number of the call). Function tools, `BaseTool` subclasses, harness tools
   and skill script tools can take it; a teammate or a sub-agent receives the same `deps`. Nothing
   changes for an agent that passes no `deps` and for a tool that takes no context.
+- Output validators: `Agent(output_validators=[...], output_retries=1, on_output_invalid=...)` and
+  `@agent.output_validator`. A validator receives the final answer (the text, or the parsed object
+  with a `response_model`) and returns it, rewritten or not; raising `ModelRetry(message)` sends
+  the message to the model, which answers again. After `output_retries` corrections the run ends
+  with the new `finish_reason` `"output_invalid"`, with the text of `on_output_invalid` if given.
+  In `run_stream` and `arun_stream` an agent with validators holds the text of an answer until it
+  passes: no part of a refused answer is emitted. Not supported yet in a Temporal workflow
+  (`worker_options()` refuses such an agent). An agent without validators is unchanged.
+- `ModelRetry` raised by a tool: its message is the result of the tool call, the tool is not run
+  again in place, and `ctx.retry` counts the calls sent back since the tool last succeeded. Works
+  in a durable run.
 - `Agent(prepare_tools=...)`: a function `(ctx: RunContext, tools) -> tools`, sync or async, called
   before every model request, that returns the tools to offer on that turn (a subset of the
   agent's tools, in the order it wants). A call to a tool that was not offered is answered like a

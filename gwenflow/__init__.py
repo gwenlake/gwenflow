@@ -13,6 +13,7 @@ from gwenflow.exceptions import (
     GwenflowException,
     MaxTurnsExceeded,
     ModelBehaviorError,
+    ModelRetry,
     UserError,
 )
 from gwenflow.flows import AutoFlow, Flow, FlowRunner
@@ -61,6 +62,7 @@ __all__ = [
     "GwenflowException",
     "MaxTurnsExceeded",
     "ModelBehaviorError",
+    "ModelRetry",
     "UserError",
     "ChatGwenlake",
     "ChatOpenAI",

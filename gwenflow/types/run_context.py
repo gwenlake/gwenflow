@@ -40,7 +40,11 @@ class RunContext(Generic[DepsT]):
     tool_call_id: Optional[str] = None
 
     retry: int = 0
-    """Attempt number of this tool call: 0 at first, then 1, 2... when the tool failed and is run again."""
+    """How many times this was tried before: 0 at first.
+
+    For a tool: the attempts of the call that raised and were run again, plus the calls
+    that ended with `ModelRetry` since the tool last succeeded in this run. For an output
+    validator: the corrections already asked for."""
 
     run_id: Optional[str] = None
 

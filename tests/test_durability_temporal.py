@@ -1672,3 +1672,76 @@ def test_a_hidden_tool_called_in_a_durable_run_is_answered_as_unknown():
     assert content == "1 EUR = Tool get_currency_rate does not exist USD"
     assert CALLS["tool"] == 0  # no activity ran for the hidden tool
     assert not _tool_requests(history)
+
+
+# ---------------------------------------------------------------------------
+# ModelRetry in a tool, and output validators
+# ---------------------------------------------------------------------------
+
+with workflow.unsafe.imports_passed_through():
+    from gwenflow import ModelRetry
+
+
+def get_rate_by_iso_code(currency: str) -> str:
+    """Exchange rate for a currency, by ISO code."""
+    CALLS["tool"] += 1
+    raise ModelRetry("Use the ISO code of the currency.")
+
+
+picky = Agent(
+    name="picky",
+    llm=RateChat(model="gpt-5-mini", context_window=128000),
+    tools=[Tool(get_rate_by_iso_code, name="get_currency_rate")],
+    history=_history(),
+    durability=TemporalDurability(),
+)
+
+
+@workflow.defn
+class PickyWorkflow(AgentWorkflow):
+    __gwenflow_agents__ = [picky]
+
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await self.run_agent(picky, prompt)).content
+
+
+def test_model_retry_in_a_tool_of_a_durable_run_is_the_result_of_the_call():
+    async def go():
+        async with await _env() as env:
+            opts = _options(PickyWorkflow)
+            async with Worker(env.client, task_queue="q", **opts):
+                out = await env.client.execute_workflow(
+                    PickyWorkflow.run,
+                    "Taux EUR ?",
+                    id="wf-picky",
+                    task_queue="q",
+                    execution_timeout=timedelta(seconds=40),
+                )
+                history = await env.client.get_workflow_handle("wf-picky").fetch_history()
+                await Replayer(workflows=opts["workflows"], workflow_runner=opts["workflow_runner"]).replay_workflow(
+                    history
+                )
+                return out, history
+
+    content, history = asyncio.run(go())
+
+    # The model reads the message alone, and the activity is not retried: it did not fail.
+    assert content == "1 EUR = Use the ISO code of the currency. USD"
+    assert CALLS["tool"] == 1
+    assert not any(e.HasField("activity_task_failed_event_attributes") for e in history.events)
+
+
+def test_output_validators_are_refused_by_the_worker_for_now():
+    validated = Agent(
+        name="validated",
+        llm=RateChat(model="gpt-5-mini", context_window=128000),
+        tools=[Tool(get_currency_rate)],
+        output_validators=[lambda text: text.upper()],
+        history=_history(),
+        durability=TemporalDurability(),
+    )
+    # Outside a workflow the agent runs; a worker refuses it when it starts.
+    assert asyncio.run(validated.arun("Taux EUR ?")).content == "1 EUR = 1.08 USD"
+    with pytest.raises(GwenflowDurabilityError, match="not supported yet with Temporal: output_validators"):
+        worker_options(agents=[validated])

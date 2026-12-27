@@ -255,7 +255,35 @@ agent = Agent(llm=llm, tools=[...], prepare_tools=prepare)
 - Teammates and sub-agents have their own configuration: `prepare_tools` applies to the agent it is set on.
 - In a durable run it is called in workflow code: it must be deterministic and do no I/O (see [docs/durability.md](docs/durability.md#run-context-and-deps)).
 
-`response.finish_reason` tells how the run ended: `"stop"`, `"length"` when the final answer was cut by the model's output token limit, `"content_filter"` when the provider's filter stopped it (`content` holds what was produced in both cases; a run whose tool calls are cut twice in a row also ends with `"length"`), `"max_turns"`, `"approval_required"` or `"interrupted"`.
+### Checking the final answer
+
+An output validator checks the final answer before the caller receives it. It returns the answer, rewritten or not, or raises `ModelRetry` with what the model must correct:
+
+```python
+from gwenflow import ModelRetry
+
+
+@agent.output_validator
+def cite_figures(ctx: RunContext[Session], text: str) -> str:
+    problems = check(text, ctx.deps)
+    if problems:
+        raise ModelRetry("Correct the answer:\n" + "\n".join(problems))
+    return substitute(text, ctx.deps)          # may rewrite the answer
+
+
+agent = Agent(llm=llm, output_validators=[cite_figures], output_retries=2)
+```
+
+- A validator runs on the final answer only, never on a turn that calls tools. It receives the text, or the parsed object when the agent has a `response_model`, and what it returns replaces the answer. Several validators run in order, each on the result of the previous one. A validator takes the `RunContext` or not (`def check(text)`), and may be sync or async.
+- `ModelRetry(message)` refuses the answer: the model reads the message and answers again, and may call tools while it corrects. `ctx.retry` is the number of corrections already asked for. A correction is a turn like any other: it counts in `usage` and against `max_turns`.
+- After `output_retries` corrections (default 1), a refused answer ends the run with `finish_reason == "output_invalid"` and no content. `on_output_invalid(ctx, last_text) -> str` supplies the text to return instead. With a `response_model`, an answer that never matches the schema is refused the same way.
+- **Streaming is buffered.** In `run_stream` and `arun_stream`, an agent with validators holds the text of an answer until it passes, then emits it in one event: no part of a refused answer is emitted. Tool events and reasoning still stream live, and an agent without validators streams as before.
+- The conversation history keeps what the caller was given: the rewritten text, or the text of `on_output_invalid`.
+- Not supported yet in a durable run: see [docs/durability.md](docs/durability.md#not-supported-yet).
+
+A tool can raise `ModelRetry` too: the message is the result of the tool call, without the wrapper of an error, and the tool is not run again in place. `ctx.retry` then counts the calls sent back since the tool last succeeded in the run.
+
+`response.finish_reason` tells how the run ended: `"output_invalid"` when the output validators refused the final answer, `"stop"`, `"length"` when the final answer was cut by the model's output token limit, `"content_filter"` when the provider's filter stopped it (`content` holds what was produced in both cases; a run whose tool calls are cut twice in a row also ends with `"length"`), `"max_turns"`, `"approval_required"` or `"interrupted"`.
 
 ## Agents with Built-in Tools
 

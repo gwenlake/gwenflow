@@ -40,6 +40,7 @@ from gwenflow.agents.subagents import (
     spawn_agent_description,
     spawn_agent_parameters,
 )
+from gwenflow.exceptions import ModelRetry
 from gwenflow.llms import ChatBase, ChatOpenAI
 from gwenflow.llms.base import CONTEXT_SAFETY_RATIO, FINISH_CONTENT_FILTER, FINISH_LENGTH
 from gwenflow.logger import logger
@@ -86,6 +87,7 @@ from gwenflow.types import (
     ToolResponse,
 )
 from gwenflow.types.response import TOOL_METADATA_KEY
+from gwenflow.types.run_context import context_parameter
 from gwenflow.utils import extract_json_str
 from gwenflow.utils.durable import in_sandbox, in_workflow, new_id
 from gwenflow.utils.tokens import keep_tokens_from_text
@@ -179,6 +181,9 @@ class FinalResultTool(BaseTool):
 
 
 MAX_VALIDATION_RETRIES = 3
+
+FINISH_OUTPUT_INVALID = "output_invalid"
+"""`finish_reason` of a run whose final answer the output validators refused to the end."""
 """How many times an invalid structured (`response_model`) answer is sent
 back to the model for correction before giving up (parsed=None, raw
 content kept)."""
@@ -255,6 +260,19 @@ ToolApprovals = Dict[str, Union[bool, ToolDenied]]
 """The user's decisions on the tool calls a run paused on, by tool call id:
 True runs the call, False or a `ToolDenied` (with the reason the model reads)
 refuses it. Only an explicit True approves."""
+
+
+@dataclass
+class _OutputVerdict:
+    """What the output validators decided about a final answer."""
+
+    content: Optional[str] = None
+    """The text of the answer: validated, or the text given in place of a refused answer."""
+    parsed: Any = None
+    correction: Optional[str] = None
+    """Sent back to the model, which answers again."""
+    refused: bool = False
+    """No correction is left: the run ends without a valid answer."""
 
 
 class _SubagentPausedError(Exception):
@@ -433,6 +451,25 @@ class Agent:
     _run_context: Optional[RunContext] = field(default=None, init=False, repr=False)
     """What the current run shares with its tools (`deps`, usage, run id), from its start to its end."""
 
+    output_validators: List[Callable[..., Any]] = field(default_factory=list, kw_only=True)
+    """Checks on the final answer: `validator(ctx, output) -> output` (or `validator(output)`).
+
+    Each one receives the answer (the text, or the parsed object with a `response_model`)
+    and returns it, rewritten or not. Raising `ModelRetry(message)` refuses the answer and
+    sends the message to the model, which answers again. Sync or async. Never run on a turn
+    that calls tools. Add one with `@agent.output_validator`."""
+
+    output_retries: int = field(default=1, kw_only=True)
+    """How many corrections the output validators may ask for in a run. When the answer is
+    still refused after them, the run ends with `finish_reason == "output_invalid"`."""
+
+    on_output_invalid: Optional[Callable[[RunContext, Optional[str]], Any]] = field(default=None, kw_only=True)
+    """`on_output_invalid(ctx, last_text) -> str`: the text returned to the user when the
+    answer is refused to the end. Without it the response has no content."""
+
+    _tool_retries: Dict[str, int] = field(default_factory=dict, init=False, repr=False)
+    """Per tool name, the calls that ended with `ModelRetry` since the tool last succeeded in this run."""
+
     _offered_tools: Optional[set] = field(default=None, init=False, repr=False)
     """Names of the tools `prepare_tools` offered on the current turn; None when every tool is on offer."""
 
@@ -577,6 +614,12 @@ class Agent:
                 message=f"{agent_name} was stopped by the {cause}", error_type=f"delegation_{response.finish_reason}"
             )
             return f"[{kind} failed] The '{agent_name}' agent was stopped by the {cause} without a final answer."
+        if response.finish_reason == FINISH_OUTPUT_INVALID and not response.content:
+            tracer.mark_error(
+                message=f"{agent_name}'s answer was refused by its output validators",
+                error_type="delegation_output_invalid",
+            )
+            return f"[{kind} failed] The '{agent_name}' agent's answer was refused by its output validation."
         if isinstance(response.parsed, BaseModel):
             return response.parsed.model_dump_json()
         if isinstance(response.parsed, (dict, list)):
@@ -934,6 +977,7 @@ class Agent:
     def _open_run_context(self, agent_response: AgentResponse) -> None:
         """Complete the context the entry point opened with the run's `deps`."""
         self._offered_tools = None  # the calls a run resumes were offered by the run that paused
+        self._tool_retries = {}
         self._run_context = RunContext(deps=self._run_deps(), usage=agent_response.usage, run_id=agent_response.run_id)
 
     @staticmethod
@@ -949,7 +993,11 @@ class Agent:
         """The context of one tool call: the run's, with the history as it is now."""
         context = self._run_context or RunContext()
         return replace(
-            context, messages=list(self.history.messages), tool_name=tool_call.name, tool_call_id=tool_call.id
+            context,
+            messages=list(self.history.messages),
+            tool_name=tool_call.name,
+            tool_call_id=tool_call.id,
+            retry=self._tool_retries.get(tool_call.name, 0),
         )
 
     def _turn_tools(self, offered: Any, catalog: List[BaseTool]) -> None:
@@ -1058,6 +1106,130 @@ class Agent:
         if func is None:
             return register
         return register(func)
+
+    def output_validator(self, func: Callable[..., Any]) -> Callable[..., Any]:
+        """Decorator that registers a check on the final answer (see `output_validators`)."""
+        self.output_validators = list(self.output_validators) + [func]
+        return func
+
+    @staticmethod
+    def _output_call(function: Callable[..., Any], context: RunContext, output: Any) -> Any:
+        """Call a validator or `on_output_invalid`, with the context when it takes one.
+
+        It takes one when its first parameter is annotated `RunContext`, or when it
+        has two parameters (`lambda ctx, text: ...`).
+        """
+        takes_context = context_parameter(function) is not None
+        if not takes_context:
+            try:
+                parameters = inspect.signature(function).parameters.values()
+            except (TypeError, ValueError):
+                parameters = []
+            positional = (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            takes_context = len([p for p in parameters if p.kind in positional and p.default is p.empty]) >= 2
+        return function(context, output) if takes_context else function(output)
+
+    @staticmethod
+    def _resolve_sync(value: Any, what: str) -> Any:
+        """The result of an output hook in a synchronous run."""
+        if not inspect.isawaitable(value):
+            return value
+        if _in_event_loop():
+            if inspect.iscoroutine(value):
+                value.close()
+            raise RuntimeError(
+                f"An event loop is running: an agent with an async {what} runs with "
+                "`await agent.arun(...)` or `agent.arun_stream(...)`."
+            )
+
+        async def resolve() -> Any:
+            return await value
+
+        return asyncio.run(resolve())
+
+    def _output_checks(self, content: Optional[str], parsed: Any, valid: bool, retries_used: int):
+        """The steps of judging a final answer, shared by the sync and async paths.
+
+        A generator: it yields each call whose result may have to be awaited,
+        is sent the result back, and returns the `_OutputVerdict`.
+        """
+        context = replace(self._turn_context(), retry=retries_used)
+        structured = self.response_model is not None
+        correction = None
+        if not valid:
+            # The answer still does not match `response_model`: nothing to give the validators.
+            correction = "The answer does not match the expected schema."
+            retries_used = self.output_retries  # the schema retries are already spent
+        else:
+            output = parsed if structured else content
+            try:
+                for validator in self.output_validators:
+                    output = yield (self._output_call, validator, context, output)
+            except ModelRetry as retry:
+                correction = retry.message
+        if correction is None:
+            if structured:
+                if output is not parsed:
+                    content = self._structured_text(output)
+                return _OutputVerdict(content=content, parsed=output)
+            if output is not None and not isinstance(output, str):
+                raise TypeError(f"An output validator of a text answer must return text, got {type(output).__name__}.")
+            return _OutputVerdict(content=output, parsed=output)
+        if retries_used < self.output_retries:
+            return _OutputVerdict(correction=correction)
+        logger.warning(f"Final answer refused by the output validators after {retries_used} correction(s).")
+        fallback = None
+        if self.on_output_invalid is not None:
+            fallback = yield (self._output_call, self.on_output_invalid, context, content)
+        return _OutputVerdict(content=fallback, refused=True)
+
+    @staticmethod
+    def _structured_text(output: Any) -> Optional[str]:
+        if isinstance(output, BaseModel):
+            return output.model_dump_json()
+        return None if output is None else json.dumps(output, ensure_ascii=False, default=str)
+
+    def _judge_output(self, content: Optional[str], parsed: Any, valid: bool, retries_used: int) -> _OutputVerdict:
+        """Run the output validators on a final answer (synchronous runs)."""
+        steps = self._output_checks(content, parsed, valid, retries_used)
+        try:
+            call = next(steps)
+            while True:
+                function, *args = call
+                try:
+                    result = self._resolve_sync(function(*args), "output validator")
+                except ModelRetry as retry:
+                    call = steps.throw(retry)
+                else:
+                    call = steps.send(result)
+        except StopIteration as done:
+            return done.value
+
+    async def _ajudge_output(
+        self, content: Optional[str], parsed: Any, valid: bool, retries_used: int
+    ) -> _OutputVerdict:
+        """Async twin of `_judge_output`: async validators are awaited on the caller's loop."""
+        steps = self._output_checks(content, parsed, valid, retries_used)
+        try:
+            call = next(steps)
+            while True:
+                function, *args = call
+                try:
+                    result = function(*args)
+                    if inspect.isawaitable(result):
+                        result = await result
+                except ModelRetry as retry:
+                    call = steps.throw(retry)
+                else:
+                    call = steps.send(result)
+        except StopIteration as done:
+            return done.value
+
+    def _content_event(self, agent_response: AgentResponse, content: str) -> AgentEventContent:
+        """Record text that was held back while the output validators had not judged it."""
+        event = AgentEventContent(agent_id=self.id, run_id=agent_response.run_id, content=content)
+        agent_response.events.append(event)
+        return event
 
     def _format_context(self, context: Optional[Union[str, Dict[str, str]]]) -> str:
         text = ""
@@ -1643,8 +1815,14 @@ class Agent:
         token = _CURRENT_TOOL_CALL_ID.set(tool_call.id)
         try:
             yield response
+            self._tool_retries.pop(tool_call.name, None)
         except _SubagentPausedError:
             pass
+        except ModelRetry as retry:
+            # The tool sends the model back to work: its message is the result of the call.
+            logger.info(f"[Tool Call] '{tool_call.name}' asks the model to retry: {retry.message}")
+            self._tool_retries[tool_call.name] = self._tool_retries.get(tool_call.name, 0) + 1
+            response.content = retry.message
         except Exception as e:
             if in_workflow() and not isinstance(e, ActivityError):
                 raise  # a bug in workflow code must fail the task, not be shown to the model
@@ -2016,7 +2194,17 @@ class Agent:
     def _can_continue(self, agent_response: AgentResponse) -> bool:
         return not agent_response.pending_approvals and not self._stop_requested.is_set()
 
-    def _end_reason(self, completed: bool, paused: bool, cut_short: Optional[str] = None, cut_off: bool = False) -> str:
+    def _end_reason(
+        self,
+        completed: bool,
+        paused: bool,
+        cut_short: Optional[str] = None,
+        cut_off: bool = False,
+        refused: bool = False,
+    ) -> str:
+        if refused:
+            # The output validators refused the final answer and no correction is left.
+            return FINISH_OUTPUT_INVALID
         if completed:
             # The final answer was cut by the output token limit or the content filter.
             return cut_short or "stop"
@@ -2170,6 +2358,8 @@ class Agent:
 
         num_turns_available = self.max_turns
         validation_retries_left = MAX_VALIDATION_RETRIES
+        output_retries_used = 0
+        refused = False
         force_structured = False
         completed = False
         response = None
@@ -2211,7 +2401,7 @@ class Agent:
                     )
                 )
 
-            if response.content:
+            if response.content and not self.output_validators:  # with validators: held until judged
                 agent_response.events.append(
                     AgentEventContent(
                         agent_id=self.id,
@@ -2245,11 +2435,26 @@ class Agent:
                         f"Final response still fails schema validation after "
                         f"{MAX_VALIDATION_RETRIES} retries: {error_msg}"
                     )
-                agent_response.content = response.content
+                answer = response.content
+                if self.output_validators:
+                    verdict = self._judge_output(answer, parsed_data, is_valid, output_retries_used)
+                    if verdict.correction is not None:
+                        output_retries_used += 1
+                        self.history.add_message(Message(role="user", content=verdict.correction))
+                        continue
+                    answer, parsed_data, refused = verdict.content, verdict.parsed, verdict.refused
+                    if answer is not None:
+                        _message.content = answer  # the history keeps what the user is given
+                        self._content_event(agent_response, answer)
+                agent_response.content = answer
                 agent_response.parsed = parsed_data
                 agent_response.messages.append(_message)
                 completed = True
                 break
+
+            if self.output_validators and response.content:
+                # Text of a turn that calls tools: not an answer, nothing to judge.
+                self._content_event(agent_response, response.content)
 
             if response.tool_calls and self.get_all_tools():
                 calls, cut_events = self._settle_cut_short_calls(response.tool_calls, cut_short, agent_response)
@@ -2288,7 +2493,7 @@ class Agent:
             )
         )
 
-        self._finish_run(agent_response, self._end_reason(completed, paused, cut_short, cut_off))
+        self._finish_run(agent_response, self._end_reason(completed, paused, cut_short, cut_off, refused))
 
         return agent_response
 
@@ -2371,6 +2576,8 @@ class Agent:
 
         num_turns_available = self.max_turns
         validation_retries_left = MAX_VALIDATION_RETRIES
+        output_retries_used = 0
+        refused = False
         force_structured = False
         completed = False
         response = None
@@ -2409,7 +2616,7 @@ class Agent:
                     )
                 )
 
-            if response.content:
+            if response.content and not self.output_validators:  # with validators: held until judged
                 agent_response.events.append(
                     AgentEventContent(
                         agent_id=self.id,
@@ -2441,11 +2648,26 @@ class Agent:
                         f"Final response still fails schema validation after "
                         f"{MAX_VALIDATION_RETRIES} retries: {error_msg}"
                     )
-                agent_response.content = response.content
+                answer = response.content
+                if self.output_validators:
+                    verdict = await self._ajudge_output(answer, parsed_data, is_valid, output_retries_used)
+                    if verdict.correction is not None:
+                        output_retries_used += 1
+                        self.history.add_message(Message(role="user", content=verdict.correction))
+                        continue
+                    answer, parsed_data, refused = verdict.content, verdict.parsed, verdict.refused
+                    if answer is not None:
+                        _message.content = answer  # the history keeps what the user is given
+                        self._content_event(agent_response, answer)
+                agent_response.content = answer
                 agent_response.parsed = parsed_data
                 agent_response.messages.append(_message)
                 completed = True
                 break
+
+            if self.output_validators and response.content:
+                # Text of a turn that calls tools: not an answer, nothing to judge.
+                self._content_event(agent_response, response.content)
 
             if response.tool_calls and self.get_all_tools():
                 calls, cut_events = self._settle_cut_short_calls(response.tool_calls, cut_short, agent_response)
@@ -2484,7 +2706,7 @@ class Agent:
             )
         )
 
-        self._finish_run(agent_response, self._end_reason(completed, paused, cut_short, cut_off))
+        self._finish_run(agent_response, self._end_reason(completed, paused, cut_short, cut_off, refused))
         if in_workflow() and self.durability is not None:
             await self.durability.after_run(self)
 
@@ -2562,6 +2784,8 @@ class Agent:
 
         num_turns_available = self.max_turns
         validation_retries_left = MAX_VALIDATION_RETRIES
+        output_retries_used = 0
+        refused = False
         force_structured = False
         completed = False
         full_content = ""
@@ -2603,11 +2827,12 @@ class Agent:
                     yield event
 
                 if chunk.content:
-                    agent_response.content = chunk.content
                     full_content += chunk.content
-                    event = AgentEventContent(agent_id=self.id, run_id=agent_response.run_id, content=chunk.content)
-                    agent_response.events.append(event)
-                    yield event
+                    if not self.output_validators:  # with validators: held until the answer is judged
+                        agent_response.content = chunk.content
+                        event = AgentEventContent(agent_id=self.id, run_id=agent_response.run_id, content=chunk.content)
+                        agent_response.events.append(event)
+                        yield event
 
                 if chunk.tool_calls:
                     final_tool_calls = chunk.tool_calls
@@ -2623,9 +2848,10 @@ class Agent:
             if answer is not None:
                 cut_short = None  # the answer is whole: the limit cut another call of the turn
                 full_content, final_tool_calls = answer, []
-                event = AgentEventContent(agent_id=self.id, run_id=agent_response.run_id, content=answer)
-                agent_response.events.append(event)
-                yield event
+                if not self.output_validators:
+                    event = AgentEventContent(agent_id=self.id, run_id=agent_response.run_id, content=answer)
+                    agent_response.events.append(event)
+                    yield event
 
             if full_thinking:
                 if agent_response.reasoning_content:
@@ -2654,10 +2880,28 @@ class Agent:
                             f"{MAX_VALIDATION_RETRIES} retries: {error_msg}"
                         )
                     agent_response.parsed = parsed_data
+                if self.output_validators:
+                    valid = self.response_model is None or is_valid
+                    verdict = self._judge_output(full_content, agent_response.parsed, valid, output_retries_used)
+                    if verdict.correction is not None:
+                        agent_response.parsed = None
+                        output_retries_used += 1
+                        self.history.add_message(Message(role="user", content=verdict.correction))
+                        continue
+                    full_content, refused = verdict.content, verdict.refused
+                    if self.response_model is not None:
+                        agent_response.parsed = verdict.parsed
+                    if full_content is not None:
+                        _message.content = full_content  # the history keeps what the user is given
+                        yield self._content_event(agent_response, full_content)
                 agent_response.content = full_content
                 agent_response.messages.append(_message)
                 completed = True
                 break
+
+            if self.output_validators and full_content:
+                # Text of a turn that calls tools: not an answer, nothing to judge.
+                yield self._content_event(agent_response, full_content)
 
             if final_tool_calls and self.get_all_tools():
                 final_tool_calls, events = self._settle_cut_short_calls(final_tool_calls, cut_short, agent_response)
@@ -2688,7 +2932,7 @@ class Agent:
         elif not completed:
             agent_response.content = None
 
-        self._finish_run(agent_response, self._end_reason(completed, paused, cut_short, cut_off))
+        self._finish_run(agent_response, self._end_reason(completed, paused, cut_short, cut_off, refused))
         tracer.record_agent_result(agent_response)
         event = AgentEventCompleted(
             agent_id=self.id,
@@ -2778,6 +3022,8 @@ class Agent:
 
         num_turns_available = self.max_turns
         validation_retries_left = MAX_VALIDATION_RETRIES
+        output_retries_used = 0
+        refused = False
         force_structured = False
         completed = False
         full_content = ""
@@ -2819,11 +3065,12 @@ class Agent:
                     yield event
 
                 if chunk.content:
-                    agent_response.content = chunk.content
                     full_content += chunk.content
-                    event = AgentEventContent(agent_id=self.id, run_id=agent_response.run_id, content=chunk.content)
-                    agent_response.events.append(event)
-                    yield event
+                    if not self.output_validators:  # with validators: held until the answer is judged
+                        agent_response.content = chunk.content
+                        event = AgentEventContent(agent_id=self.id, run_id=agent_response.run_id, content=chunk.content)
+                        agent_response.events.append(event)
+                        yield event
 
                 if chunk.tool_calls:
                     final_tool_calls = chunk.tool_calls
@@ -2839,9 +3086,10 @@ class Agent:
             if answer is not None:
                 cut_short = None  # the answer is whole: the limit cut another call of the turn
                 full_content, final_tool_calls = answer, []
-                event = AgentEventContent(agent_id=self.id, run_id=agent_response.run_id, content=answer)
-                agent_response.events.append(event)
-                yield event
+                if not self.output_validators:
+                    event = AgentEventContent(agent_id=self.id, run_id=agent_response.run_id, content=answer)
+                    agent_response.events.append(event)
+                    yield event
 
             if full_thinking:
                 if agent_response.reasoning_content:
@@ -2870,10 +3118,28 @@ class Agent:
                             f"{MAX_VALIDATION_RETRIES} retries: {error_msg}"
                         )
                     agent_response.parsed = parsed_data
+                if self.output_validators:
+                    valid = self.response_model is None or is_valid
+                    verdict = await self._ajudge_output(full_content, agent_response.parsed, valid, output_retries_used)
+                    if verdict.correction is not None:
+                        agent_response.parsed = None
+                        output_retries_used += 1
+                        self.history.add_message(Message(role="user", content=verdict.correction))
+                        continue
+                    full_content, refused = verdict.content, verdict.refused
+                    if self.response_model is not None:
+                        agent_response.parsed = verdict.parsed
+                    if full_content is not None:
+                        _message.content = full_content  # the history keeps what the user is given
+                        yield self._content_event(agent_response, full_content)
                 agent_response.content = full_content
                 agent_response.messages.append(_message)
                 completed = True
                 break
+
+            if self.output_validators and full_content:
+                # Text of a turn that calls tools: not an answer, nothing to judge.
+                yield self._content_event(agent_response, full_content)
 
             if final_tool_calls and self.get_all_tools():
                 final_tool_calls, events = self._settle_cut_short_calls(final_tool_calls, cut_short, agent_response)
@@ -2907,7 +3173,7 @@ class Agent:
         elif not completed:
             agent_response.content = None
 
-        self._finish_run(agent_response, self._end_reason(completed, paused, cut_short, cut_off))
+        self._finish_run(agent_response, self._end_reason(completed, paused, cut_short, cut_off, refused))
         tracer.record_agent_result(agent_response)
         event = AgentEventCompleted(
             agent_id=self.id,
