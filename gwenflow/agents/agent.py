@@ -59,7 +59,7 @@ from gwenflow.telemetry._semconv import (
     SUBAGENT_STRUCTURED,
     SUBAGENT_TOOLS,
 )
-from gwenflow.tools import BaseTool, MCPServer, Tool, ToolReturn
+from gwenflow.tools import BaseTool, MCPServer, Tool, ToolDefinition, ToolReturn
 from gwenflow.tools.tool import bind_run_context
 from gwenflow.types import (
     AgentEventCompleted,
@@ -319,13 +319,18 @@ class Agent:
     tools: List[BaseTool] = field(default_factory=list)
     """A list of tools that the agent can use."""
 
-    prepare_tools: Optional[Callable[[RunContext, List[BaseTool]], Any]] = field(default=None, kw_only=True)
+    prepare_tools: Optional[Callable[[RunContext, List[ToolDefinition]], Any]] = field(default=None, kw_only=True)
     """Chooses the tools offered to the model on each turn: `prepare_tools(ctx, tools) -> tools`.
 
-    Called before every model request with the run's `RunContext` and all the agent's
-    tools; returns the ones to offer on that turn, a subset of those it was given (an
-    empty list offers none). Sync or async. A call to a tool that was not offered is
-    answered as a call to a tool that does not exist."""
+    Called before every model request with the run's `RunContext` and a `ToolDefinition`
+    (name, description, parameters) for each of the agent's tools; returns the definitions
+    to offer on that turn, in the order it wants (an empty list offers none). Sync or async.
+    The definitions are copies made for that request: the function never reaches the
+    agent's tools, and a `description` or `parameters` it changes is what the model is sent
+    for that request only. A name it was not given is refused (a tool cannot be renamed);
+    the same name twice keeps the first. Arguments are still validated against the
+    function's annotations (`validate_arguments`), not against changed `parameters`. A call
+    to a tool that was not offered is answered as a call to a tool that does not exist."""
 
     dynamic_instructions: Optional[Callable[[RunContext], Any]] = field(default=None, kw_only=True)
     """Instructions that follow the state of the run: `dynamic_instructions(ctx) -> str | None`.
@@ -337,16 +342,17 @@ class Agent:
     mcp_servers: List[MCPServer] = field(default_factory=list)
     """A list of MCP servers that the agent can use."""
 
-    strict_tool_schemas: bool = field(default=False, kw_only=True)
-    """The default `strict_schema` of the tools this agent wraps itself, with `@agent.tool`.
+    typed_tool_schemas: bool = field(default=False, kw_only=True)
+    """The default `typed_schema` of the tools this agent wraps itself, with `@agent.tool`.
     A tool built elsewhere (`Tool(function)`, a `BaseTool`, the tools of a skill or of a
-    harness) carries its own setting."""
+    harness) carries its own setting. `validate_tool_arguments=True` implies it."""
 
     validate_tool_arguments: bool = field(default=False, kw_only=True)
     """Default of `validate_arguments` for the tools registered with `@agent.tool`: the
     arguments the model sends are validated against the annotations, and the model is told
-    what is wrong instead of the tool running on them. The tools the agent is given keep
-    their own setting."""
+    what is wrong instead of the tool running on them. Their schema then follows the
+    annotations (`typed_schema`), whatever `typed_tool_schemas` says. The tools the agent is
+    given keep their own setting."""
 
     tool_choice: Literal["auto", "required", "none"] | str | None = None
     """The tool choice to use when calling the model."""
@@ -1037,28 +1043,66 @@ class Agent:
             retry=self._tool_retries.get(tool_call.name, 0),
         )
 
+    def _tool_definitions(self, catalog: List[BaseTool]) -> List[ToolDefinition]:
+        """What `prepare_tools` is given: a fresh description of each tool, with nothing of the tool itself."""
+        return [
+            ToolDefinition(name=tool.name, description=tool.description, parameters=copy.deepcopy(tool.parameters))
+            for tool in catalog
+        ]
+
     def _turn_tools(self, offered: Any, catalog: List[BaseTool]) -> None:
         """Put on the wire the tools `prepare_tools` returned for this turn."""
-        if isinstance(offered, BaseTool) or not isinstance(offered, (list, tuple)):
+        if not isinstance(offered, (list, tuple)) or not all(isinstance(d, ToolDefinition) for d in offered):
+            got = type(offered).__name__
+            if isinstance(offered, (list, tuple)):
+                got = f"a list with {sorted({type(d).__name__ for d in offered if not isinstance(d, ToolDefinition)})}"
             raise TypeError(
-                "`prepare_tools` must return the list of the tools to offer (an empty list offers none), "
-                f"got {type(offered).__name__}."
+                "`prepare_tools` must return the list of the tools to offer, as the `ToolDefinition` objects "
+                f"it was given (an empty list offers none), got {got}."
             )
-        given = {id(tool) for tool in catalog}
-        foreign = [getattr(tool, "name", repr(tool)) for tool in offered if id(tool) not in given]
+        by_name: Dict[str, BaseTool] = {}
+        for tool in catalog:
+            by_name.setdefault(tool.name, tool)
+        foreign = [definition.name for definition in offered if definition.name not in by_name]
         if foreign:
             raise ValueError(
                 f"`prepare_tools` returned tools it was not given: {foreign}. "
-                "It can only filter or reorder the agent's tools."
+                "It can filter, reorder and describe the agent's tools, not add or rename one."
             )
-        tools = list({id(tool): tool for tool in offered}.values())
-        self._offered_tools = {tool.name for tool in tools}
+        chosen: Dict[str, ToolDefinition] = {}
+        for definition in offered:
+            chosen.setdefault(definition.name, definition)
+        tools = [self._described(by_name[name], definition) for name, definition in chosen.items()]
+        self._offered_tools = set(chosen)
         if catalog and self.response_model is not None:
             # As in `_llm_tools`, and also when no tool is offered: the turn is
             # configured for an agent that has tools (see `_configure_llm_for_turn`).
             tools.append(self._final_result_tool())
         self.llm.tools = tools or None
         self.history.reserved_tokens = self._tools_token_count()
+
+    @staticmethod
+    def _described(tool: BaseTool, definition: ToolDefinition) -> BaseTool:
+        """What goes on the wire for `tool` on this turn: the tool, or a copy that carries a changed definition.
+
+        The agent's tool is never changed: the copy lives for one model request,
+        and the call the model makes is run by the agent's own tool.
+        """
+        if definition.description == tool.description and definition.parameters == tool.parameters:
+            return tool
+        described = copy.copy(tool)
+        described.description = definition.description
+        described.parameters = definition.parameters
+        described.function_schema = {
+            "type": "function",
+            "function": {
+                "name": tool.name,
+                "description": definition.description or "",
+                "parameters": definition.parameters,
+            },
+        }
+        described._turn_definition = True  # read by the durable model proxy, to send it with the request
+        return described
 
     def _turn_context(self) -> RunContext:
         """The context of the run before a model request, with the history as it is now."""
@@ -1069,7 +1113,7 @@ class Agent:
         if self.prepare_tools is None:
             return
         catalog = self.get_all_tools()
-        offered = self.prepare_tools(self._turn_context(), list(catalog))
+        offered = self.prepare_tools(self._turn_context(), self._tool_definitions(catalog))
         if inspect.isawaitable(offered):
             if _in_event_loop():
                 if inspect.iscoroutine(offered):
@@ -1090,7 +1134,7 @@ class Agent:
         if self.prepare_tools is None:
             return
         catalog = await self.aget_all_tools()
-        offered = self.prepare_tools(self._turn_context(), list(catalog))
+        offered = self.prepare_tools(self._turn_context(), self._tool_definitions(catalog))
         if inspect.isawaitable(offered):
             offered = await offered
         self._turn_tools(offered, catalog)
@@ -1167,21 +1211,23 @@ class Agent:
         func: Optional[Callable] = None,
         *,
         requires_approval: bool = False,
-        strict_schema: Optional[bool] = None,
+        typed_schema: Optional[bool] = None,
         validate_arguments: Optional[bool] = None,
     ) -> Callable:
         """Decorator that registers a function as a tool on this agent instance.
 
         Use it bare (`@agent.tool`) or with options (`@agent.tool(requires_approval=True)`).
-        `strict_schema` is the one of `Tool`; left out, it is the agent's `strict_tool_schemas`.
+        `typed_schema` is the one of `Tool`; left out, it is the agent's `typed_tool_schemas`.
         `validate_arguments` likewise; left out, it is the agent's `validate_tool_arguments`.
+        A tool that validates its arguments has a typed schema: `typed_schema=False` on a
+        tool that validates is refused.
         """
-        strict = self.strict_tool_schemas if strict_schema is None else strict_schema
+        typed = (self.typed_tool_schemas or None) if typed_schema is None else typed_schema
         validate = self.validate_tool_arguments if validate_arguments is None else validate_arguments
 
         def register(func: Callable) -> Callable:
             self.tools = list(self.tools) + [
-                Tool(func, requires_approval=requires_approval, strict_schema=strict, validate_arguments=validate)
+                Tool(func, requires_approval=requires_approval, typed_schema=typed, validate_arguments=validate)
             ]
             self.llm.tools = self._llm_tools(self.tools)
             self.llm.tool_choice = self.tool_choice

@@ -9,11 +9,12 @@ import asyncio
 import json
 import textwrap
 from pathlib import Path
+from typing import List
 from unittest.mock import MagicMock
 
 import pytest
 
-from gwenflow import Agent, Harness
+from gwenflow import Agent, Harness, Tool
 from gwenflow.harness import HarnessError, harness_json_schema
 from gwenflow.llms.base import ChatBase
 from gwenflow.types import AgentResponse, ModelResponse, RequestUsage, TextContent, ToolCall
@@ -97,13 +98,19 @@ def _turn(content=None, tool_calls=None):
     return ModelResponse(parts=parts, usage=RequestUsage(input_tokens=10, output_tokens=5))
 
 
+SENT = []
+"""The description of the tools of each request of the last scripted agent, by name."""
+
+
 def _script(agent, turns):
     """Put `agent` on a scripted model; returns the names of the tools each request offered."""
     script = iter(turns)
     offered = []
+    SENT.clear()
 
     def invoke(input=None, **kw):
         offered.append(sorted(t.name for t in agent.llm.tools or []))
+        SENT.append({t.name: t.description for t in agent.llm.tools or []})
         return next(script)
 
     async def ainvoke(input=None, **kw):
@@ -499,3 +506,243 @@ def test_a_harness_with_model_settings_loads_on_a_scripted_model(root):
     _write(root, "harness.yaml", "model: gpt-5-mini\nmodel_settings: {no_such_setting: 1}\n")
     with pytest.raises(HarnessError, match="no_such_setting"):
         Harness.load(root).build_agent(llm=ScriptedModel([]))
+
+
+# ---------------------------------------------------------------------------
+# typed_tool_schemas, validate_tool_arguments: the schema of the harness's own tools
+# ---------------------------------------------------------------------------
+
+TYPED_TOOLS = '''
+from typing import List, Optional
+
+
+def total(prefixes: List[str], year: Optional[int] = None) -> str:
+    """Total of the accounts."""
+    return f"{prefixes!r} {year!r}"
+'''
+
+BUILT_TOOLS = '''
+from typing import List
+
+from gwenflow import Tool
+
+
+def balance(prefixes: List[str]) -> str:
+    """Balance of the accounts."""
+    return repr(prefixes)
+
+
+def entries(prefixes: List[str]) -> str:
+    """Entries of the accounts."""
+    return repr(prefixes)
+
+
+tools = [Tool(balance), Tool(entries, typed_schema=True)]
+'''
+
+DEFAULT_TOTAL = {"prefixes": {"type": "string"}, "year": {"type": "string"}}
+TYPED_TOTAL = {"prefixes": {"type": "array", "items": {"type": "string"}}, "year": {"type": "integer"}}
+BAD_TOTAL = ToolCall(id="t1", name="total", arguments='{"prefixes": "70", "year": "2025"}')
+GOOD_TOTAL = ToolCall(id="t2", name="total", arguments='{"prefixes": ["70"], "year": "2025"}')
+
+
+@pytest.fixture
+def typed_root(tmp_path: Path) -> Path:
+    root = tmp_path / "books"
+    _write(root, "tools/ledger.py", TYPED_TOOLS)
+    _write(root, "tools/built.py", BUILT_TOOLS)
+    return root
+
+
+def _schemas(agent) -> dict:
+    return {t.name: (t.parameters["properties"], t.typed_schema, t.validate_arguments) for t in agent.tools}
+
+
+def _wire(tools) -> str:
+    return json.dumps([[t.name, t.description, t.parameters, t.function_schema] for t in tools], sort_keys=True)
+
+
+def test_without_the_keys_the_schemas_are_those_of_before(typed_root):
+    _write(typed_root, "harness.yaml", "name: books\nmodel: gpt-5-mini\n")
+    harness = Harness.load(typed_root)
+    agent = harness.build_agent()
+
+    assert harness.config.typed_tool_schemas is False and harness.config.validate_tool_arguments is False
+    assert agent.typed_tool_schemas is False and agent.validate_tool_arguments is False
+    assert all(a is b for a, b in zip(agent.tools, harness.tools, strict=True))  # the tools the harness loaded
+    assert _schemas(agent)["total"] == (DEFAULT_TOTAL, False, False)
+    # Byte for byte what a bare `Tool(function)`, the wrapping of before, sends.
+    (total,) = [t for t in harness.tools if t.name == "total"]
+    assert _wire([total]) == _wire([Tool(total.function)])
+
+
+def test_typed_tool_schemas_types_the_functions_the_harness_wraps(typed_root):
+    _write(typed_root, "harness.yaml", "name: books\nmodel: gpt-5-mini\ntyped_tool_schemas: true\n")
+    harness = Harness.load(typed_root)
+    agent = harness.build_agent()
+    schemas = _schemas(agent)
+
+    assert schemas["total"] == (TYPED_TOTAL, True, False)
+    assert _schemas(harness)["total"] == schemas["total"]  # `harness.tools` shows what the definition asks
+    # A tool file that builds its own `Tool` objects keeps what it set.
+    assert schemas["balance"] == ({"prefixes": {"type": "string"}}, False, False)
+    assert schemas["entries"] == ({"prefixes": {"type": "array", "items": {"type": "string"}}}, True, False)
+    assert agent.typed_tool_schemas is True and agent.validate_tool_arguments is False  # defaults of `@agent.tool`
+
+    @agent.tool
+    def added(prefixes: List[str]) -> str:
+        """Added in code."""
+
+    assert agent.tools[-1].typed_schema is True
+
+
+def test_validate_tool_arguments_alone_gives_typed_schemas(typed_root):
+    _write(typed_root, "harness.yaml", "name: books\nmodel: gpt-5-mini\nvalidate_tool_arguments: true\n")
+    agent = Harness.load(typed_root).build_agent()
+    schemas = _schemas(agent)
+
+    assert schemas["total"] == (TYPED_TOTAL, True, True)
+    assert schemas["balance"][1:] == (False, False) and schemas["entries"][1:] == (True, False)
+    assert agent.validate_tool_arguments is True
+
+
+@pytest.mark.parametrize("path", PATHS)
+def test_a_harness_validates_the_arguments_of_its_tools(typed_root, path):
+    _write(typed_root, "harness.yaml", "name: books\nmodel: gpt-5-mini\nvalidate_tool_arguments: true\n")
+    agent = Harness.load(typed_root).build_agent()
+    _script(agent, [_turn(tool_calls=[BAD_TOTAL]), _turn(tool_calls=[GOOD_TOTAL]), _turn("Done.")])
+    response = _run(agent, path)
+
+    refused, accepted = [m.content for m in response.messages if m.role == "tool"]
+    assert refused.startswith("Invalid arguments for tool 'total':\n- prefixes: Input should be a valid list")
+    assert accepted == "['70'] 2025"  # converted to the annotations
+
+
+def test_the_tools_given_in_code_and_the_builtin_ones_are_not_changed(typed_root):
+    _write(
+        typed_root,
+        "harness.yaml",
+        "name: books\nmodel: gpt-5-mini\nvalidate_tool_arguments: true\ncapabilities:\n  - PubMedTool\n",
+    )
+
+    def mine(prefixes: List[str]) -> str:
+        """Given in code."""
+
+    given = Tool(mine)
+    harness = Harness.load(typed_root)
+    agent = harness.build_agent(tools=[given])
+    by_name = {t.name: t for t in agent.tools}
+
+    assert by_name["mine"] is given and given.typed_schema is False and given.validate_arguments is False
+    builtin = [t for t in agent.tools if type(t).__name__ == "PubMedTool"]
+    assert builtin and builtin[0].validate_arguments is False and builtin[0].typed_schema is False
+
+
+def test_build_agent_overrides_the_keys(typed_root):
+    _write(typed_root, "harness.yaml", "name: books\nmodel: gpt-5-mini\ntyped_tool_schemas: true\n")
+    harness = Harness.load(typed_root)
+
+    off = harness.build_agent(typed_tool_schemas=False)
+    assert _schemas(off)["total"] == (DEFAULT_TOTAL, False, False) and off.typed_tool_schemas is False
+    assert _schemas(off)["entries"][1] is True  # built in its tool file: kept
+
+    validating = harness.build_agent(validate_tool_arguments=True)
+    assert _schemas(validating)["total"] == (TYPED_TOTAL, True, True) and validating.validate_tool_arguments is True
+
+    # The code wins over the file, and validating implies a typed schema whatever the other says.
+    both = harness.build_agent(typed_tool_schemas=False, validate_tool_arguments=True)
+    assert _schemas(both)["total"] == (TYPED_TOTAL, True, True)
+
+    # Each agent has its own tools: the harness, and an agent built before, are as they were.
+    assert _schemas(harness)["total"] == (TYPED_TOTAL, True, False)
+    assert _schemas(off)["total"] == (DEFAULT_TOTAL, False, False)
+    assert _schemas(harness.build_agent())["total"] == (TYPED_TOTAL, True, False)
+
+    _write(typed_root, "harness.yaml", "name: books\nmodel: gpt-5-mini\n")
+    plain = Harness.load(typed_root)
+    assert _schemas(plain.build_agent(typed_tool_schemas=True))["total"] == (TYPED_TOTAL, True, False)
+    assert _schemas(plain.build_agent())["total"] == (DEFAULT_TOTAL, False, False)
+
+
+COUNTER = """
+---
+description: Totals accounts.
+tools: [total, balance]
+validate_tool_arguments: true
+---
+You total accounts.
+"""
+
+PLAIN_COUNTER = """
+---
+description: Totals accounts.
+tools: [total]
+---
+You total accounts.
+"""
+
+
+def test_a_subagent_sets_the_schemas_of_its_own_tools(typed_root):
+    _write(typed_root, "harness.yaml", "name: lead\nmodel: gpt-5-mini\n")
+    _write(typed_root, "subagents/counter/AGENT.md", COUNTER)
+    lead = Harness.load(typed_root).build_agent()
+    (counter,) = lead.team
+
+    assert _schemas(lead)["total"] == (DEFAULT_TOTAL, False, False)  # the orchestrator did not ask
+    assert _schemas(counter)["total"] == (TYPED_TOTAL, True, True)
+    assert _schemas(counter)["balance"][1:] == (False, False)  # built in its tool file: kept
+    assert counter.validate_tool_arguments is True and lead.validate_tool_arguments is False
+
+    # And the other way round: the keys of the harness are those of its agent, not of a subagent.
+    _write(typed_root, "harness.yaml", "name: lead\nmodel: gpt-5-mini\ntyped_tool_schemas: true\n")
+    _write(typed_root, "subagents/counter/AGENT.md", PLAIN_COUNTER)
+    lead = Harness.load(typed_root).build_agent()
+    assert _schemas(lead)["total"] == (TYPED_TOTAL, True, False)
+    assert _schemas(lead.team[0])["total"] == (DEFAULT_TOTAL, False, False)
+
+
+def test_the_schema_and_the_check_command_know_the_tool_schema_keys(typed_root):
+    from click.testing import CliRunner
+
+    from gwenflow.cli import main
+
+    properties = harness_json_schema()["properties"]
+    assert (
+        properties["typed_tool_schemas"]["type"] == "boolean" and properties["typed_tool_schemas"]["default"] is False
+    )
+    assert properties["validate_tool_arguments"]["default"] is False
+
+    _write(typed_root, "harness.yaml", "name: books\nmodel: gpt-5-mini\nvalidate_tool_arguments: true\n")
+    result = CliRunner().invoke(main, ["harness", "check", str(typed_root)])
+    assert result.exit_code == 0, result.output
+    assert "validate_tool_arguments" in result.output
+
+    _write(typed_root, "harness.yaml", "name: books\nmodel: gpt-5-mini\ntyped_tool_schemas: maybe\n")
+    with pytest.raises(HarnessError, match="typed_tool_schemas"):
+        Harness.load(typed_root)
+
+
+EDITING = """
+from gwenflow import RunContext
+
+
+def describe(ctx: RunContext[dict], tools: list) -> list:
+    for tool in tools:
+        if tool.name == "read_document":
+            tool.description = f"Read one of: {', '.join(ctx.deps['documents'])}."
+    return [tool for tool in tools if tool.name != "list_accounts"]
+"""
+
+
+@pytest.mark.parametrize("path", PATHS)
+def test_prepare_tools_of_a_harness_receives_definitions(root, path):
+    _write(root, "harness.yaml", "name: ledger\nmodel: gpt-5-mini\nprepare_tools: editing.describe\n")
+    _write(root, "functions/editing.py", EDITING)
+    harness = Harness.load(root)
+    agent = harness.build_agent()
+    _script(agent, [_turn("Done.")])
+    _run(agent, path, deps=_deps(documents=True))
+
+    assert SENT == [{"read_document": "Read one of: a.pdf."}]
+    # The tools of the harness, shared by every agent it builds, are as they were.
+    assert {t.name: t.description for t in harness.tools}["read_document"] == "Read an attached document."

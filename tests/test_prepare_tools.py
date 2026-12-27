@@ -1,25 +1,33 @@
 """`prepare_tools`: the tools offered to the model are chosen before every request.
 
-It filters: it returns some of the tools it was given, in the order it wants.
-A call to a tool that was not offered on the turn is answered like a call to a
-tool that does not exist. An agent without it sends the same request as before.
+It receives a `ToolDefinition` for each tool of the agent, a copy made for the
+request, and returns those to offer, in the order it wants. What it changes on
+a definition is sent for that request only: the agent's tools are out of its
+reach. A call to a tool that was not offered on the turn is answered like a
+call to a tool that does not exist. An agent without it sends the same request
+as before.
 """
 
 import asyncio
-from dataclasses import dataclass
+import copy
+import json
+from dataclasses import dataclass, replace
+from typing import List, Optional
 from unittest.mock import MagicMock
 
 import pytest
 from pydantic import BaseModel
 
-from gwenflow import Agent, RunContext, Tool
+from gwenflow import Agent, RunContext, Tool, ToolDefinition
 from gwenflow.llms.base import ChatBase
+from gwenflow.llms.openai import ChatOpenAI
 from gwenflow.types import AgentResponse, ModelResponse, RequestUsage, TextContent, ToolCall
 
 
 @dataclass
 class Session:
     documents: bool = False
+    user: str = ""
 
 
 def attach_document(ctx: RunContext[Session], name: str) -> str:
@@ -77,6 +85,8 @@ def _agent(turns, **kwargs):
             {
                 "tools": None if tools is None else [t.name for t in tools],
                 "objects": None if tools is None else list(tools),
+                # What a provider client writes in the request for these tools, as text.
+                "wire": json.dumps([ChatOpenAI._tool_to_openai(None, t) for t in tools or []], sort_keys=True),
                 "tool_choice": agent.llm.tool_choice,
                 "reserved_tokens": agent.history.reserved_tokens,
             }
@@ -260,7 +270,7 @@ def test_an_empty_list_offers_no_tool(path):
 
 @pytest.mark.parametrize("path", PATHS)
 def test_a_tool_that_was_not_given_is_refused(path):
-    stranger = Tool(list_accounts, name="stranger")
+    stranger = ToolDefinition(name="stranger", description="List the accounts.")
     agent = _agent([_turn("ok")], prepare_tools=lambda ctx, tools: tools + [stranger])
     with pytest.raises(ValueError, match=r"returned tools it was not given: \['stranger'\]"):
         _run(agent, path)
@@ -268,11 +278,40 @@ def test_a_tool_that_was_not_given_is_refused(path):
 
 
 @pytest.mark.parametrize("path", PATHS)
-@pytest.mark.parametrize("returned", [None, "read_document", Tool(list_accounts)], ids=["None", "str", "a tool"])
-def test_anything_but_a_list_is_refused(path, returned):
+def test_changing_the_name_of_a_definition_does_not_rename_a_tool(path):
+    def rename(ctx, tools):
+        tools[0].name = "attach"
+        return tools
+
+    agent = _agent([_turn("ok")], prepare_tools=rename)
+    with pytest.raises(ValueError, match=r"returned tools it was not given: \['attach'\]"):
+        _run(agent, path)
+    assert [t.name for t in agent.tools] == ALL
+
+
+@pytest.mark.parametrize("path", PATHS)
+def test_the_same_name_twice_keeps_the_first(path):
+    def twice(ctx, tools):
+        again = replace(tools[0], description="A second description.")
+        return [tools[2], tools[0], again, tools[2]]
+
+    agent = _agent([_turn("ok")], prepare_tools=twice)
+    _run(agent, path)
+    assert agent.requests[0]["tools"] == ["list_accounts", "attach_document"]
+    assert "A second description." not in agent.requests[0]["wire"]
+
+
+@pytest.mark.parametrize("path", PATHS)
+@pytest.mark.parametrize(
+    "returned",
+    [None, "read_document", Tool(list_accounts), [Tool(list_accounts)], ["read_document"]],
+    ids=["None", "str", "a tool", "tools", "names"],
+)
+def test_anything_but_a_list_of_definitions_is_refused(path, returned):
     agent = _agent([_turn("ok")], prepare_tools=lambda ctx, tools: returned)
     with pytest.raises(TypeError, match="must return the list of the tools to offer"):
         _run(agent, path)
+    assert agent.requests == []
 
 
 def test_an_async_prepare_tools_in_a_synchronous_run_inside_an_event_loop_says_what_to_call():
@@ -283,6 +322,149 @@ def test_an_async_prepare_tools_in_a_synchronous_run_inside_an_event_loop_says_w
 
     with pytest.raises(RuntimeError, match="async `prepare_tools`"):
         asyncio.run(inside_a_loop())
+
+
+# ---------------------------------------------------------------------------
+# Definitions: copies of what the model is told, for one request
+# ---------------------------------------------------------------------------
+
+
+def _sent(request) -> dict:
+    """The tools of a request, by name, as a provider client writes them."""
+    return {tool["function"]["name"]: tool["function"] for tool in json.loads(request["wire"])}
+
+
+@pytest.mark.parametrize("path", PATHS)
+def test_prepare_tools_receives_definitions_and_nothing_of_the_tools(path):
+    seen = []
+
+    def spy(ctx, tools):
+        seen.append(tools)
+        return tools
+
+    agent = _agent([_turn(tool_calls=[ATTACH]), _turn("ok")], prepare_tools=spy)
+    _run(agent, path, deps=Session())
+
+    first, second = seen
+    for definition, tool in zip(first, agent.tools, strict=True):
+        assert type(definition) is ToolDefinition
+        assert vars(definition) == {"name": tool.name, "description": tool.description, "parameters": tool.parameters}
+        # A copy, all the way down, and no way back to the tool or to its function.
+        assert definition.parameters is not tool.parameters
+        assert definition.parameters["properties"] is not tool.parameters["properties"]
+        assert not any(value is tool or callable(value) for value in vars(definition).values())
+    assert first[1].description == "Read an attached document."
+    assert first[1].parameters["properties"] == {"name": {"type": "string"}}
+    # Each request gets its own copies.
+    assert all(a is not b and a.parameters is not b.parameters for a, b in zip(first, second, strict=True))
+
+
+def personalize(ctx: RunContext[Session], tools: List[ToolDefinition]) -> List[ToolDefinition]:
+    """Describes `read_document` for the user of the run, on the turns where they have documents."""
+    if ctx.deps.documents:
+        return tools
+    for tool in tools:
+        if tool.name == "read_document":
+            tool.description = f"Read a document of {ctx.deps.user}."
+            tool.parameters["properties"]["name"]["description"] = f"One of the files of {ctx.deps.user}"
+            tool.parameters["properties"]["name"]["enum"] = [f"{ctx.deps.user}.pdf"]
+    return tools
+
+
+async def apersonalize(ctx: RunContext[Session], tools: List[ToolDefinition]) -> List[ToolDefinition]:
+    await asyncio.sleep(0)
+    return personalize(ctx, tools)
+
+
+@pytest.mark.parametrize("path", PATHS)
+@pytest.mark.parametrize("function", [personalize, apersonalize], ids=["sync", "async"])
+def test_a_changed_definition_is_sent_on_that_turn_only_and_never_reaches_the_tool(path, function):
+    """The leak this closes: a description written for a user must not be read by the next one."""
+    turns = [_turn(tool_calls=[ATTACH]), _turn("ok"), _turn("ok")]
+    agent = _agent(turns, prepare_tools=function)
+    tools = list(agent.tools)
+    before = copy.deepcopy([(t.name, t.description, t.parameters, t.function_schema) for t in tools])
+    original = {"name": "read_document", "description": "Read an attached document."}
+    original["parameters"] = copy.deepcopy(tools[1].parameters)
+
+    _run(agent, path, deps=Session(user="alice"))  # the first turn attaches a document
+    _run(agent, path, deps=Session(user="bob", documents=True))
+
+    first, second, other_run = (_sent(r)["read_document"] for r in agent.requests)
+    assert first["description"] == "Read a document of alice."
+    assert first["parameters"]["properties"]["name"] == {
+        "type": "string",
+        "description": "One of the files of alice",
+        "enum": ["alice.pdf"],
+    }
+    assert second == original  # the next turn starts again from the tool
+    assert other_run == original and "alice" not in agent.requests[2]["wire"]
+    # The agent's tools are the same objects, unchanged, and are what every other request carries.
+    assert all(a is b for a, b in zip(agent.tools, tools, strict=True))
+    assert [(t.name, t.description, t.parameters, t.function_schema) for t in tools] == before
+    assert agent.requests[1]["objects"] == tools and agent.requests[2]["objects"] == tools
+    # On the first turn the two tools left alone are the agent's own, in place.
+    assert agent.requests[0]["objects"][0] is tools[0] and agent.requests[0]["objects"][2] is tools[2]
+    assert agent.requests[0]["objects"][1] is not tools[1]
+
+
+@pytest.mark.parametrize("path", PATHS)
+def test_a_definition_can_be_replaced_by_a_new_one_of_the_same_name(path):
+    def describe(ctx, tools):
+        return [replace(t, description=t.description + " Ask before.") for t in tools]
+
+    agent = _agent([_turn("ok")], prepare_tools=describe)
+    _run(agent, path)
+    assert [f["description"] for f in _sent(agent.requests[0]).values()] == [
+        "Attach a document to the conversation. Ask before.",
+        "Read an attached document. Ask before.",
+        "List the accounts. Ask before.",
+    ]
+    assert agent.tools[2].description == "List the accounts."
+
+
+@pytest.mark.parametrize("path", PATHS)
+def test_the_token_budget_counts_what_is_sent(path):
+    def describe(ctx, tools):
+        tools[0].description = "Attach a document. " * 200
+        return tools
+
+    described = _agent([_turn("ok")], prepare_tools=describe)
+    plain = _agent([_turn("ok")])
+    _run(described, path)
+    _run(plain, path)
+    assert described.requests[0]["reserved_tokens"] > plain.requests[0]["reserved_tokens"] + 500
+
+
+def total(prefixes: List[str], year: Optional[int] = None) -> str:
+    """Total of the accounts."""
+    return f"{len(prefixes)} accounts, {year}"
+
+
+@pytest.mark.parametrize("path", PATHS)
+def test_changed_parameters_guide_the_model_and_enforce_nothing(path):
+    """Arguments are validated against the annotations of the function, whatever the definition says."""
+
+    def only_2025(ctx, tools):
+        tools[0].parameters["properties"]["year"] = {"type": "integer", "enum": [2025]}
+        tools[0].parameters["properties"].pop("prefixes")
+        return tools
+
+    outside = ToolCall(id="c1", name="total", arguments='{"prefixes": ["70"], "year": "2024"}')
+    wrong = ToolCall(id="c2", name="total", arguments='{"prefixes": "70", "year": 2025}')
+    agent = _agent(
+        [_turn(tool_calls=[outside]), _turn(tool_calls=[wrong]), _turn("ok")],
+        tools=[Tool(total, validate_arguments=True)],
+        prepare_tools=only_2025,
+    )
+    response = _run(agent, path)
+
+    assert _sent(agent.requests[0])["total"]["parameters"]["properties"] == {
+        "year": {"type": "integer", "enum": [2025]}
+    }
+    accepted, refused = _tool_results(response)
+    assert accepted == "1 accounts, 2024"  # outside the narrowed schema, within the annotations: run, and converted
+    assert refused.startswith("Invalid arguments for tool 'total':\n- prefixes: Input should be a valid list")
 
 
 # ---------------------------------------------------------------------------
@@ -298,12 +480,15 @@ class Answer(BaseModel):
 @pytest.mark.parametrize("offered", [WITHOUT_DOCUMENTS, []], ids=["some tools", "no tool"])
 def test_final_result_stays_on_offer_with_a_response_model(path, offered):
     final = ToolCall(id="f1", name="final_result", arguments='{"text": "ok"}')
-    agent = _agent(
-        [_turn(tool_calls=[final])],
-        response_model=Answer,
-        prepare_tools=lambda ctx, tools: [t for t in tools if t.name in offered],
-    )
+    given = []
+
+    def choose(ctx, tools):
+        given.append([t.name for t in tools])
+        return [t for t in tools if t.name in offered]
+
+    agent = _agent([_turn(tool_calls=[final])], response_model=Answer, prepare_tools=choose)
     response = _run(agent, path)
+    assert given == [ALL]  # the structured-output tool is the agent's: the function is not shown it
     assert agent.requests[0]["tools"] == [*offered, "final_result"]
     assert response.parsed == Answer(text="ok")
 
@@ -352,11 +537,14 @@ def test_without_prepare_tools_the_request_is_the_same_as_before(path):
     assert plain.llm.tools is wire  # never reassigned
     assert plain._offered_tools is None
 
-    # And an agent whose prepare_tools keeps everything sends the same tools, choice and budget.
+    # And an agent whose prepare_tools keeps everything sends the same tools (the agent's own
+    # objects, the same text on the wire), choice and budget.
     passthrough = _agent([_turn(tool_calls=[ATTACH]), _turn("ok")], prepare_tools=lambda ctx, tools: tools)
     _run(passthrough, path, deps=Session())
     strip = [{k: v for k, v in r.items() if k != "objects"} for r in plain.requests]
     assert [{k: v for k, v in r.items() if k != "objects"} for r in passthrough.requests] == strip
+    for request in passthrough.requests:
+        assert all(a is b for a, b in zip(request["objects"], passthrough.tools, strict=True))
 
 
 # ---------------------------------------------------------------------------

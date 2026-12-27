@@ -28,10 +28,16 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   context sends the same activity request as before, so running workflows replay unchanged.
 - `Agent(prepare_tools=...)`: a function `(ctx: RunContext, tools) -> tools`, sync or async, called
   before every model request, that returns the tools to offer on that turn (a subset of the
-  agent's tools, in the order it wants). A call to a tool that was not offered is answered like a
-  call to a tool that does not exist, and is never submitted for approval. The context budget
-  counts the tools offered. In a durable run it is called in the workflow. An agent without
-  `prepare_tools` sends the same requests as before.
+  agent's tools, in the order it wants). It receives and returns `ToolDefinition` objects
+  (exported from `gwenflow`): `name`, `description` and `parameters`, copies made for that request
+  with no reference to the tool or to its function, so that nothing it writes can reach the
+  agent's tools, which every run shares. A `description` or `parameters` it changes is what the
+  model is sent for that request only; arguments are still validated against the function's
+  annotations. A name it was not given is refused; the same name twice keeps the first. A call
+  to a tool that was not offered is answered like a call to a tool that does not exist, and is
+  never submitted for approval. The context budget counts what is sent. In a durable run it is
+  called in the workflow, and a changed definition travels with the model request. An agent
+  without `prepare_tools` sends the same requests as before.
 - Output validators: `Agent(output_validators=[...], output_retries=1, on_output_invalid=...)` and
   `@agent.output_validator`. A validator receives the final answer (the text, or the parsed object
   with a `response_model`) and returns it, rewritten or not; raising `ModelRetry(message)` sends
@@ -58,8 +64,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the default of `@agent.tool`. The arguments the model sends are checked against the annotations
   with pydantic and converted (`"2025"` becomes `2025`); arguments that do not fit are not passed
   to the tool, and the model reads what is wrong as the result of its call (`ModelRetry`). Works in
-  a durable run. Meant for tools with `strict_schema=True`. Without the option nothing is validated
-  or converted, as before.
+  a durable run. A tool that validates has a typed schema, without `typed_schema=True` being
+  written: the model is asked for what the validation accepts. `typed_schema=False` with
+  `validate_arguments=True` is refused when the tool is built. Without the option nothing is
+  validated or converted, as before.
 - `gwenflow.testing`: `ScriptedModel`, a model that plays a script of turns (texts, `tool_call(...)`,
   `ModelResponse`s, functions) and records the requests, the tools offered and the system prompts,
   to test an agent or a harness without a provider. It accepts the settings of a real client
@@ -72,14 +80,21 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `functions/*.py` folder of a harness (`file.function`), which are never offered to the model; a
   name that matches no function is refused when the harness is loaded. `Harness.functions` holds
   them, and `gwenflow harness check` lists the controls. A harness without these keys is unchanged.
-- Tool schemas that follow the annotations, opt-in: `Tool(function, strict_schema=True)`,
-  `BaseTool` subclasses (`MyTool(strict_schema=True)`), `@agent.tool(strict_schema=True)`, and
-  `Agent(strict_tool_schemas=True)` as the default of `@agent.tool`. Also
-  `function_to_json_schema(..., strict=True)`. `List[X]` and the other sequences become arrays of
+- Tool schemas that follow the annotations, opt-in: `Tool(function, typed_schema=True)`,
+  `BaseTool` subclasses (`MyTool(typed_schema=True)`), `@agent.tool(typed_schema=True)`, and
+  `Agent(typed_tool_schemas=True)` as the default of `@agent.tool`. Also
+  `function_to_json_schema(..., typed=True)`. `List[X]` and the other sequences become arrays of
   X, `Dict[str, X]` an object, `Optional[X]` X, `Literal` and `Enum` an `enum`, a pydantic model
   or a dataclass its JSON schema. Arguments are passed as the model sent them, without
   conversion. **The default is unchanged** (everything but the bare types is sent as `"string"`),
-  so that existing tools keep receiving what they were written for.
+  so that existing tools keep receiving what they were written for. "Typed" is not the strict mode
+  of a provider, which gwenflow does not turn on for tools.
+- Harness: `typed_tool_schemas` and `validate_tool_arguments` in `harness.yaml` and in the
+  frontmatter of a subagent's `AGENT.md`, for the functions of `tools/*.py` the harness wraps
+  itself, and as the defaults of `@agent.tool` on the agent built.
+  `build_agent(typed_tool_schemas=..., validate_tool_arguments=...)` replaces them. A tool file
+  that builds its own `Tool(...)` objects, the tools given in code, those of the skills' scripts
+  and the MCP tools are not changed. A harness without these keys is unchanged.
 - Model catalog, verified on 2026-12-27. New, with their prices: `claude-opus-5-6`, `claude-sonnet-5-6`,
   `gpt-6.2-cyber`, `gemini-helium`, `mistral-5-flash`, `mistral-5-nano` (also `mistral-5-0-flash`,
   `mistral-5-0-nano`).

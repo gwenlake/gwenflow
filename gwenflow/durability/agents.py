@@ -58,6 +58,15 @@ class _ActivityChat(ChatBase):
             "tool_choice": self.tool_choice,
             "structured_output": self.response_format is not None,
         }
+        # What `prepare_tools` changed of a tool for this request (an MCP tool already travels
+        # with its definition). Only then: the request of the other agents does not change.
+        described = [
+            {"name": t.name, "description": t.description, "parameters": t.parameters}
+            for t in (self.tools or [])
+            if getattr(t, "_turn_definition", False) and not getattr(t, "server", None)
+        ]
+        if described:
+            request["tool_definitions"] = described
         data = await workflow.execute_activity(
             self.durability._activity_name(self.activity), request, **self.durability._config_for_model(self.target)
         )
@@ -95,7 +104,7 @@ class _ActivityTool(BaseTool):
             function_schema=target.function_schema,
             max_retries=target.max_retries,
             requires_approval=target.requires_approval,
-            strict_schema=target.strict_schema,
+            typed_schema=target.typed_schema,
             durability=durability,
         )
         tool._context_param = target._context_param  # the agent binds the run's context around the call

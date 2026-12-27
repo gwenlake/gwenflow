@@ -297,6 +297,10 @@ class TemporalDurability:
                 tools_by_name[d["name"]] = _MCPTool(
                     _mcp_name=d["name"], _mcp_description=d["description"], _mcp_parameters=d["parameters"]
                 )
+            for d in request.get("tool_definitions") or []:  # what `prepare_tools` changed for this request
+                described = copy.copy(tools_by_name[d["name"]])
+                described.description, described.parameters = d["description"], d["parameters"]
+                tools_by_name[d["name"]] = described
             names = request["tool_names"]
             llm.tools = [tools_by_name[n] for n in names] if names else None
             llm.tool_choice = request["tool_choice"]

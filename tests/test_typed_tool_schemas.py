@@ -2,7 +2,7 @@
 
 By default `function_to_json_schema` sends as `"string"` every annotation but
 the bare types, so the model is told to send text where the function expects a
-list or a number. `strict_schema=True` on a tool makes the schema follow the
+list or a number. `typed_schema=True` on a tool makes the schema follow the
 annotations. The default is unchanged: the first test pins it.
 """
 
@@ -149,7 +149,7 @@ def _parameters(func, **kwargs):
 
 
 def test_by_default_the_schema_is_what_it_was():
-    """Pinned: these are the schemas sent before `strict` existed."""
+    """Pinned: these are the schemas sent before `typed` existed."""
     assert function_to_json_schema(total) == {
         "type": "function",
         "function": {
@@ -170,18 +170,18 @@ def test_by_default_the_schema_is_what_it_was():
     assert parameters == {"type": "object", "properties": EVERY_KIND_BY_DEFAULT, "required": REQUIRED}
     assert list(parameters["properties"]) == list(EVERY_KIND_BY_DEFAULT)  # same order too
 
-    assert function_to_json_schema(every_kind, strict=False) == function_to_json_schema(every_kind)
+    assert function_to_json_schema(every_kind, typed=False) == function_to_json_schema(every_kind)
     assert Tool(every_kind).parameters == parameters
-    assert Tool(every_kind).strict_schema is False
+    assert Tool(every_kind).typed_schema is False
 
 
 # ---------------------------------------------------------------------------
-# strict=True
+# typed=True
 # ---------------------------------------------------------------------------
 
 
 def test_the_example_of_the_documentation():
-    assert _parameters(total, strict=True) == {
+    assert _parameters(total, typed=True) == {
         "type": "object",
         "properties": {
             "prefixes": {"type": "array", "items": {"type": "string"}, "description": "Account number prefixes."},
@@ -192,7 +192,7 @@ def test_the_example_of_the_documentation():
     }
 
 
-STRICT = {
+TYPED = {
     # bare types, as by default
     "text": {"type": "string"},
     "count": {"type": "integer"},
@@ -235,13 +235,13 @@ STRICT = {
 }
 
 
-@pytest.mark.parametrize("name", STRICT)
+@pytest.mark.parametrize("name", TYPED)
 def test_each_mapping(name):
-    assert _parameters(every_kind, strict=True)["properties"][name] == STRICT[name]
+    assert _parameters(every_kind, typed=True)["properties"][name] == TYPED[name]
 
 
 def test_a_pydantic_model_or_a_dataclass_gives_its_json_schema():
-    properties = _parameters(every_kind, strict=True)["properties"]
+    properties = _parameters(every_kind, typed=True)["properties"]
 
     assert properties["period"] == {
         "type": "object",
@@ -259,21 +259,21 @@ def test_a_pydantic_model_or_a_dataclass_gives_its_json_schema():
 
 def test_a_nested_model_is_written_in_place():
     """A `$ref` to the model's own `$defs` would point nowhere inside the schema of the tool."""
-    ledger = _parameters(every_kind, strict=True)["properties"]["ledger"]
+    ledger = _parameters(every_kind, typed=True)["properties"]["ledger"]
 
     assert "$defs" not in ledger and "$ref" not in str(ledger)
     assert ledger["properties"]["period"]["properties"]["year"] == {"title": "Year", "type": "integer"}
 
-    node = _parameters(every_kind, strict=True)["properties"]["node"]  # a model that contains itself
+    node = _parameters(every_kind, typed=True)["properties"]["node"]  # a model that contains itself
     assert "$ref" not in str(node)
     assert node["properties"]["children"]["items"] == {"type": "object"}
 
 
 def test_the_required_parameters_the_order_and_the_context_are_the_same_in_both_modes():
-    strict, default = _parameters(every_kind, strict=True), _parameters(every_kind)
-    assert strict["required"] == default["required"] == REQUIRED
-    assert list(strict["properties"]) == list(default["properties"])
-    assert "ctx" not in strict["properties"] and "args" not in strict["properties"]
+    typed, default = _parameters(every_kind, typed=True), _parameters(every_kind)
+    assert typed["required"] == default["required"] == REQUIRED
+    assert list(typed["properties"]) == list(default["properties"])
+    assert "ctx" not in typed["properties"] and "args" not in typed["properties"]
 
 
 def test_annotations_written_as_text_are_resolved():
@@ -285,13 +285,13 @@ def test_annotations_written_as_text_are_resolved():
     def resolvable(prefixes: "List[str]", year: "Optional[int]" = None):
         """Look accounts up."""
 
-    assert _parameters(resolvable, strict=True)["properties"] == {
+    assert _parameters(resolvable, typed=True)["properties"] == {
         "prefixes": {"type": "array", "items": {"type": "string"}},
         "year": {"type": "integer"},
     }
     # One name that cannot be resolved: the function is still a tool, its parameters sent as text.
-    assert set(_parameters(lookup, strict=True)["properties"]) == {"prefixes", "year", "unknown"}
-    assert _parameters(lookup, strict=True)["properties"]["unknown"] == {"type": "string"}
+    assert set(_parameters(lookup, typed=True)["properties"]) == {"prefixes", "year", "unknown"}
+    assert _parameters(lookup, typed=True)["properties"]["unknown"] == {"type": "string"}
 
 
 # ---------------------------------------------------------------------------
@@ -300,13 +300,13 @@ def test_annotations_written_as_text_are_resolved():
 
 
 def test_tool_takes_the_switch():
-    strict = Tool(total, strict_schema=True)
-    assert strict.strict_schema is True
-    assert strict.parameters["properties"]["prefixes"]["type"] == "array"
-    assert strict.function_schema["function"]["parameters"] == strict.parameters
+    typed = Tool(total, typed_schema=True)
+    assert typed.typed_schema is True
+    assert typed.parameters["properties"]["prefixes"]["type"] == "array"
+    assert typed.function_schema["function"]["parameters"] == typed.parameters
     assert Tool(total).parameters["properties"]["prefixes"]["type"] == "string"
 
-    explicit = Tool(total, strict_schema=True, parameters={"type": "object", "properties": {}})
+    explicit = Tool(total, typed_schema=True, parameters={"type": "object", "properties": {}})
     assert explicit.parameters == {"type": "object", "properties": {}}  # given parameters win, as before
 
 
@@ -320,9 +320,9 @@ def test_a_base_tool_subclass_takes_the_switch():
             return f"{prefixes!r} {year!r}"
 
     assert TotalTool().parameters["properties"]["prefixes"] == {"type": "string"}
-    assert TotalTool().strict_schema is False
-    strict = TotalTool(strict_schema=True)
-    assert strict.parameters["properties"] == {
+    assert TotalTool().typed_schema is False
+    typed = TotalTool(typed_schema=True)
+    assert typed.parameters["properties"] == {
         "prefixes": {"type": "array", "items": {"type": "string"}},
         "year": {"type": "integer"},
     }
@@ -364,24 +364,24 @@ def test_the_agent_decorator_takes_the_switch_and_the_agent_gives_its_default():
     def plain(prefixes: List[str]) -> str:
         """Plain."""
 
-    @agent.tool(strict_schema=True)
-    def strict(prefixes: List[str]) -> str:
-        """Strict."""
+    @agent.tool(typed_schema=True)
+    def typed(prefixes: List[str]) -> str:
+        """Typed."""
 
     by_name = {t.name: t for t in agent.tools}
     assert by_name["plain"].parameters["properties"]["prefixes"] == {"type": "string"}
-    assert by_name["strict"].parameters["properties"]["prefixes"] == {"type": "array", "items": {"type": "string"}}
+    assert by_name["typed"].parameters["properties"]["prefixes"] == {"type": "array", "items": {"type": "string"}}
     assert {t.name: t.parameters for t in agent.llm.tools} == {t.name: t.parameters for t in agent.tools}
 
-    agent = _scripted_agent([], strict_tool_schemas=True, tools=[Tool(total)])
+    agent = _scripted_agent([], typed_tool_schemas=True, tools=[Tool(total)])
 
     @agent.tool
     def by_default(prefixes: List[str]) -> str:
-        """Strict, from the agent."""
+        """Typed, from the agent."""
 
-    @agent.tool(strict_schema=False, requires_approval=True)
+    @agent.tool(typed_schema=False, requires_approval=True)
     def opted_out(prefixes: List[str]) -> str:
-        """Not strict."""
+        """Not typed."""
 
     by_name = {t.name: t for t in agent.tools}
     assert by_name["by_default"].parameters["properties"]["prefixes"]["type"] == "array"
@@ -420,7 +420,7 @@ def _run(agent, path):
 
 @pytest.mark.parametrize("path", ["run", "arun", "run_stream", "arun_stream"])
 def test_the_function_receives_what_the_model_sent(path):
-    """No coercion in either mode: a strict schema asks for a list, and the function gets the list."""
+    """No coercion in either mode: a typed schema asks for a list, and the function gets the list."""
     received = []
 
     def total(prefixes: List[str], year: Optional[int] = None, mode: Mode = Mode.DEBIT) -> str:
@@ -429,7 +429,7 @@ def test_the_function_receives_what_the_model_sent(path):
         return "1250"
 
     call = ToolCall(id="c1", name="total", arguments='{"prefixes": ["70", "706"], "year": 2025, "mode": "credit"}')
-    agent = _scripted_agent([_turn(tool_calls=[call]), _turn("1250")], tools=[Tool(total, strict_schema=True)])
+    agent = _scripted_agent([_turn(tool_calls=[call]), _turn("1250")], tools=[Tool(total, typed_schema=True)])
 
     response = _run(agent, path)
 
@@ -442,21 +442,21 @@ def test_the_function_receives_what_the_model_sent(path):
 # ---------------------------------------------------------------------------
 
 
-def test_the_activity_copy_of_a_tool_carries_its_strict_schema():
+def test_the_activity_copy_of_a_tool_carries_its_typed_schema():
     pytest.importorskip("temporalio")
     from gwenflow.durability import TemporalDurability
     from gwenflow.durability.agents import _ActivityTool
 
-    strict, plain = Tool(total, strict_schema=True), Tool(total)
+    typed, plain = Tool(total, typed_schema=True), Tool(total)
 
-    copy = _ActivityTool.wrap(strict, TemporalDurability())
-    assert copy.parameters == strict.parameters  # what the model is sent in the workflow
+    copy = _ActivityTool.wrap(typed, TemporalDurability())
+    assert copy.parameters == typed.parameters  # what the model is sent in the workflow
     assert copy.parameters["properties"]["prefixes"] == {
         "type": "array",
         "items": {"type": "string"},
         "description": "Account number prefixes.",
     }
-    assert copy.strict_schema is True
+    assert copy.typed_schema is True
 
     copy = _ActivityTool.wrap(plain, TemporalDurability())
-    assert copy.parameters == plain.parameters and copy.strict_schema is False
+    assert copy.parameters == plain.parameters and copy.typed_schema is False

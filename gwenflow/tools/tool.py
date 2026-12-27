@@ -213,12 +213,12 @@ def _resolved_annotations(func) -> dict:
         return {}
 
 
-def function_to_json_schema(func, name: str = None, description: str = None, strict: bool = False) -> dict:
+def function_to_json_schema(func, name: str = None, description: str = None, typed: bool = False) -> dict:
     """Convert a Python function into an OpenAI-compatible tool schema.
 
     By default only the bare types `str`, `int`, `float`, `bool`, `list` and
     `dict` are told to the model; every other annotation is sent as
-    `"string"`. With ``strict=True`` the schema follows the annotations:
+    `"string"`. With ``typed=True`` the schema follows the annotations:
     `List[X]` and the other sequences are arrays of X, `Dict[str, X]` an
     object, `Optional[X]` is X, `Literal` and `Enum` are an `enum`, a pydantic
     model or a dataclass its JSON schema. A union of several types, a
@@ -251,7 +251,7 @@ def function_to_json_schema(func, name: str = None, description: str = None, str
 
     doc_summary, doc_params = _parse_docstring(func)
     context_param = context_parameter(func)
-    resolved = _resolved_annotations(func) if strict else {}
+    resolved = _resolved_annotations(func) if typed else {}
 
     parameters = {}
     for param in signature.parameters.values():
@@ -268,7 +268,7 @@ def function_to_json_schema(func, name: str = None, description: str = None, str
             param_desc = doc_params.get(param.name, "")
 
         entry: dict = {"type": param_type}
-        if strict:
+        if typed:
             entry = dict(_annotation_schema(resolved.get(param.name, param.annotation)) or entry)
         if param_desc:
             entry["description"] = param_desc
@@ -358,6 +358,32 @@ class ToolReturn:
     metadata: Any = None
 
 
+@dataclass
+class ToolDefinition:
+    """What the model is told of a tool: its name, its description and the JSON schema of its arguments.
+
+    `prepare_tools` receives one per tool of the agent, built for the model request to
+    come, and returns those to offer. A definition is a copy: it holds no reference to the
+    tool or to its function, and what is changed on it (`description`, `parameters`) is
+    sent to the model for that request only.
+    """
+
+    name: str
+    description: str | None = None
+    parameters: dict[str, Any] = field(default_factory=dict)
+
+
+def _typed_schema(name: str | None, typed_schema: bool | None, validate_arguments: bool) -> bool:
+    """Whether the schema of a tool follows the annotations: asked for, or implied by the validation."""
+    if validate_arguments and typed_schema is False:
+        raise ValueError(
+            f"Tool {name!r}: `validate_arguments=True` needs a typed schema, and `typed_schema=False` was given. "
+            "The arguments are validated against the annotations: with the default schema the model is told "
+            'that a `List[str]` is a `"string"`, and would be refused for sending one. Leave `typed_schema` out.'
+        )
+    return bool(typed_schema) or bool(validate_arguments)
+
+
 @dataclass(kw_only=True)
 class BaseTool(ABC):
     name: str = field(default=None)
@@ -370,16 +396,20 @@ class BaseTool(ABC):
     """The agent runs the tool only after the user approved the call, and runs it once:
     `max_retries` is ignored, since a failure after the side effect (a write that timed
     out) would repeat a change the user approved a single time."""
-    strict_schema: bool = field(default=False, kw_only=True)
+    typed_schema: bool | None = field(default=None, kw_only=True)
     """The schema sent to the model follows the annotations (`List[str]` is an array of
     strings, `Optional[int]` an integer, `Literal` an enum) instead of sending as
     `"string"` everything but the bare types. The tool then receives what the schema
-    says: a list, an integer. See `function_to_json_schema`."""
+    says: a list, an integer. See `function_to_json_schema`. Left out, it is False,
+    unless the tool validates its arguments (`validate_arguments`): validating implies a
+    typed schema. Once the tool is built it reads True or False."""
     validate_arguments: bool = field(default=False, kw_only=True)
     """The arguments the model sends are validated against the annotations before the tool
     runs, and converted to them (`"2025"` becomes `2025` for an `int`). Arguments that do
     not fit are not passed to the tool: the model reads what is wrong (`ModelRetry`) and
-    calls again. Meant for tools whose schema follows the annotations (`strict_schema`)."""
+    calls again. The schema of a tool that validates follows the annotations
+    (`typed_schema`), so that the model is asked for what the validation accepts;
+    `typed_schema=False` with `validate_arguments=True` is refused."""
     _context_param: str | None = field(default=None, init=False, repr=False)
     """Name of the parameter that takes the `RunContext`, when the tool asks for one."""
     _arguments_model: Any = field(default=None, init=False, repr=False)
@@ -403,7 +433,8 @@ class BaseTool(ABC):
 
     def __post_init__(self):
         self._context_param = context_parameter(self._run)
-        self.function_schema = function_to_json_schema(self._run, strict=self.strict_schema)
+        self.typed_schema = _typed_schema(self.name or type(self).__name__, self.typed_schema, self.validate_arguments)
+        self.function_schema = function_to_json_schema(self._run, typed=self.typed_schema)
         if self.name is None:
             self.name = self.function_schema["function"]["name"]
         if self.description is None:
@@ -534,7 +565,7 @@ class Tool(BaseTool):
         max_results: int = 50,
         max_retries: int | None = 3,
         requires_approval: bool = False,
-        strict_schema: bool = False,
+        typed_schema: bool | None = None,
         validate_arguments: bool = False,
     ):
         self.function = function
@@ -545,7 +576,7 @@ class Tool(BaseTool):
         self.max_results = max_results
         self.max_retries = max_retries
         self.requires_approval = requires_approval
-        self.strict_schema = strict_schema
+        self.typed_schema = typed_schema
         self.validate_arguments = validate_arguments
         self._arguments_model = None
         self.__post_init__()
@@ -556,7 +587,9 @@ class Tool(BaseTool):
     def __post_init__(self):
         if self.function is not None:
             self._context_param = context_parameter(self.function)
-            self.function_schema = function_to_json_schema(self.function, strict=self.strict_schema)
+            name = self.name or getattr(self.function, "__name__", None)
+            self.typed_schema = _typed_schema(name, self.typed_schema, self.validate_arguments)
+            self.function_schema = function_to_json_schema(self.function, typed=self.typed_schema)
             if self.name is None:
                 self.name = self.function_schema["function"]["name"]
             if self.description is None:

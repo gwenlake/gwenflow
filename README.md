@@ -238,20 +238,35 @@ agent.run("What are the sales of the year?", deps=session)
 `prepare_tools` decides, before every model request, which of the agent's tools the model is offered. It reads the run's `RunContext`, so the list can follow the state of the conversation:
 
 ```python
+from gwenflow import Agent, RunContext, ToolDefinition
+
 DOCUMENT_TOOLS = {"read_document", "search_document"}
 
 
-def prepare(ctx: RunContext[Session], tools: list[BaseTool]) -> list[BaseTool]:
-    return tools if ctx.deps.documents else [t for t in tools if t.name not in DOCUMENT_TOOLS]
+def prepare(ctx: RunContext[Session], tools: list[ToolDefinition]) -> list[ToolDefinition]:
+    return [t for t in tools if t.name not in DOCUMENT_TOOLS or ctx.deps.documents]
 
 
 agent = Agent(llm=llm, tools=[...], prepare_tools=prepare)
 ```
 
-- It is called with all the agent's tools (MCP tools included) and returns the ones to offer on that turn, in the order it wants. It filters: returning a tool it was not given, or anything but a list, raises an error before the request is sent. An empty list offers no tool.
+- It is called with a `ToolDefinition` for each of the agent's tools (MCP tools included) and returns the ones to offer on that turn, in the order it wants. An empty list offers no tool. Filtering by name, as above, is the common use.
+- **A definition is a copy, not the tool.** It holds what the model is told of a tool and nothing else: `name`, `description` and `parameters` (the JSON schema of the arguments). It is built for that request, with no reference to the tool or to its function. The agent's tools are shared by every run, of every user: the function cannot reach them, so what it writes for one conversation never shows in another.
+- **What it changes is sent for that request only.** A `description` or `parameters` changed on a definition (in place, or on a new `ToolDefinition` of the same name) is what the model reads on that turn; the next turn starts again from the tool.
+
+  ```python
+  def prepare(ctx: RunContext[Session], tools: list[ToolDefinition]) -> list[ToolDefinition]:
+      for tool in tools:
+          if tool.name == "read_document":
+              tool.parameters["properties"]["name"]["enum"] = ctx.deps.documents
+      return tools
+  ```
+
+- **Changing `parameters` guides the model, it does not enforce anything.** The call the model makes is run by the agent's tool, and its arguments are validated against the annotations of the function ([`validate_arguments`](#validating-the-arguments-of-a-tool)), not against the changed schema: check in the tool what must hold.
+- A name the function was not given is refused, and so is anything but a list of definitions, before the request is sent. Changing `name` is therefore not a way to rename a tool. The same name returned twice keeps the first.
 - It may be sync or async. An async one needs `arun` or `arun_stream` when an event loop is already running.
 - A call to a tool that was not offered on the turn is answered with the message of a tool that does not exist, and the run continues; such a call is never submitted for approval. A call approved by the user runs when the run resumes, whatever `prepare_tools` says by then.
-- The context budget counts the tools actually offered. With a `response_model`, the `final_result` tool stays on offer.
+- The context budget counts what is actually sent. With a `response_model`, the `final_result` tool stays on offer: the agent adds it, and it is not in the list the function is given.
 - Teammates and sub-agents have their own configuration: `prepare_tools` applies to the agent it is set on.
 - In a durable run it is called in workflow code: it must be deterministic and do no I/O (see [docs/durability.md](docs/durability.md#run-context-and-deps)).
 
@@ -319,7 +334,7 @@ A tool can raise `ModelRetry` too: the message is the result of the tool call, w
 
 ### Tool schemas that follow the annotations
 
-The schema of a tool is built from the annotations of its function. By default only the bare types `str`, `int`, `float`, `bool`, `list` and `dict` are told to the model: every other annotation is sent as `"string"`. `strict_schema=True` makes the schema follow the annotations:
+The schema of a tool is built from the annotations of its function. By default only the bare types `str`, `int`, `float`, `bool`, `list` and `dict` are told to the model: every other annotation is sent as `"string"`. `typed_schema=True` makes the schema follow the annotations:
 
 ```python
 def total(prefixes: List[str], year: Optional[int] = None, mode: Literal["debit", "credit"] = "debit"): ...
@@ -327,13 +342,13 @@ def total(prefixes: List[str], year: Optional[int] = None, mode: Literal["debit"
 # by default
 {"prefixes": {"type": "string"}, "year": {"type": "string"}, "mode": {"type": "string"}}
 
-# Tool(total, strict_schema=True)
+# Tool(total, typed_schema=True)
 {"prefixes": {"type": "array", "items": {"type": "string"}},
  "year": {"type": "integer"},
  "mode": {"type": "string", "enum": ["debit", "credit"]}}
 ```
 
-| Annotation | With `strict_schema=True` |
+| Annotation | With `typed_schema=True` |
 |---|---|
 | `List[X]`, `list[X]`, `Sequence[X]`, `Set[X]`, `Tuple[X, ...]` | an array of X |
 | `Dict[str, X]` | an object whose values are X |
@@ -342,9 +357,10 @@ def total(prefixes: List[str], year: Optional[int] = None, mode: Literal["debit"
 | a pydantic model, a dataclass | its JSON schema |
 | a union of several types, no annotation, anything else | `"string"`, as by default |
 
-- **Where to set it.** `Tool(function, strict_schema=True)`, `MyTool(strict_schema=True)` for a `BaseTool` subclass, `@agent.tool(strict_schema=True)`. `Agent(strict_tool_schemas=True)` is the default of `@agent.tool` on that agent; it does not rebuild the tools the agent is given. In a harness or a skill's scripts, list the tools yourself: `tools = [Tool(total, strict_schema=True)]`. MCP tools bring their own schema.
-- **What the function receives.** The arguments the model sent, parsed from JSON and passed as they are, in both modes: nothing is converted. With a strict schema an array arrives as a `list` and an integer as an `int`; an `Enum` parameter receives the value (`"credit"`), a model or a dataclass parameter a `dict`.
-- **The default is unchanged, and stays so**, so that existing tools keep working: a tool written for the default parses text by hand (`"70, 706"`, `int(year)`), and with a strict schema it would receive `["70", "706"]` and `2025`. Turn `strict_schema=True` on tool by tool, adapting the function at the same time.
+- **Where to set it.** `Tool(function, typed_schema=True)`, `MyTool(typed_schema=True)` for a `BaseTool` subclass, `@agent.tool(typed_schema=True)`. `Agent(typed_tool_schemas=True)` is the default of `@agent.tool` on that agent; it does not rebuild the tools the agent is given. In a harness, `typed_tool_schemas: true` in `harness.yaml` sets it for the functions of `tools/*.py` (see [Harness](#harness)). In a skill's scripts, list the tools yourself: `tools = [Tool(total, typed_schema=True)]`. MCP tools bring their own schema.
+- **Typed is not the provider's strict mode.** A typed schema describes the arguments as the annotations do. It does not turn on the constrained mode some providers call "strict", where the provider guarantees that the output matches the schema: the model can still send something else, which [`validate_arguments`](#validating-the-arguments-of-a-tool) catches.
+- **What the function receives.** The arguments the model sent, parsed from JSON and passed as they are, in both modes: nothing is converted. With a typed schema an array arrives as a `list` and an integer as an `int`; an `Enum` parameter receives the value (`"credit"`), a model or a dataclass parameter a `dict`.
+- **The default is unchanged, and stays so**, so that existing tools keep working: a tool written for the default parses text by hand (`"70, 706"`, `int(year)`), and with a typed schema it would receive `["70", "706"]` and `2025`. Turn `typed_schema=True` on tool by tool, adapting the function at the same time.
 
 ### Validating the arguments of a tool
 
@@ -353,7 +369,7 @@ By default a tool receives what the model sent, as it is. With `validate_argumen
 ```python
 def total(prefixes: List[str], year: Optional[int] = None) -> str: ...
 
-tool = Tool(total, strict_schema=True, validate_arguments=True)
+tool = Tool(total, validate_arguments=True)
 ```
 
 | The model sends | The tool receives |
@@ -371,10 +387,10 @@ Invalid arguments for tool 'total':
 Correct them and call the tool again.
 ```
 
-- **Where to set it.** `Tool(function, validate_arguments=True)`, `MyTool(validate_arguments=True)`, `@agent.tool(validate_arguments=True)`; `Agent(validate_tool_arguments=True)` is the default of `@agent.tool` on that agent.
+- **Where to set it.** `Tool(function, validate_arguments=True)`, `MyTool(validate_arguments=True)`, `@agent.tool(validate_arguments=True)`; `Agent(validate_tool_arguments=True)` is the default of `@agent.tool` on that agent; `validate_tool_arguments: true` in `harness.yaml` sets it for the functions of `tools/*.py`.
 - **What is checked.** Each parameter against its annotation, with pydantic: missing arguments, wrong types, values outside a `Literal` or an `Enum`, and arguments the function does not have (unless it takes `**kwargs`). The `RunContext` parameter is not an argument.
 - **What the function receives.** The validated values: `"2025"` becomes `2025` for an `int`, an `Enum` parameter receives the member, a pydantic model parameter an instance. Only the arguments the model sent are passed, so the defaults stay those of the function.
-- **Use it with `strict_schema=True`.** Validation checks the annotations; with the default schema the model is told that a `List[str]` is a `"string"`, and would be refused for sending one.
+- **A tool that validates has a typed schema.** Validation checks the annotations, so the schema must say what they say: with the default schema the model would be told that a `List[str]` is a `"string"`, and refused for sending one. `validate_arguments=True` therefore builds the schema as [`typed_schema=True`](#tool-schemas-that-follow-the-annotations) does, without writing it, and `Agent(validate_tool_arguments=True)` gives typed schemas to the tools the agent wraps. `Tool(function, typed_schema=False, validate_arguments=True)` is contradictory and is refused when the tool is built. `typed_schema=True` alone stays possible: a typed schema, nothing validated.
 - A refused call is a `ModelRetry`: it is not retried in place, it counts in `ctx.retry`, and it works in a durable run. A signature pydantic cannot validate is refused when the tool is built.
 - **The default is unchanged**: without the option nothing is validated or converted.
 
@@ -662,6 +678,8 @@ output_validators:                 # functions/figures.py: checks on the final a
 output_retries: 2                  # corrections the validators may ask for (default 1)
 output_history: model              # the history keeps the model's text, not the rewritten one (default: returned)
 on_output_invalid: figures.fallback   # the text returned when the answer is refused to the end
+typed_tool_schemas: true           # the schemas of the functions of tools/*.py follow their annotations
+validate_tool_arguments: true      # and the arguments the model sends them are validated (implies the line above)
 metadata: {}                       # free keys for your application
 ```
 
@@ -688,6 +706,8 @@ from gwenflow import RunContext
 def prepare(ctx: RunContext[Session], tools: list) -> list:
     return tools if ctx.deps.documents else [t for t in tools if t.name != "read_document"]
 ```
+
+`typed_tool_schemas` and `validate_tool_arguments` (booleans, `false` by default) set the [schema](#tool-schemas-that-follow-the-annotations) and the [validation](#validating-the-arguments-of-a-tool) of the tools the harness makes itself from the functions of `tools/*.py`, and are the defaults of `@agent.tool` on the agent it builds. `validate_tool_arguments: true` alone gives typed schemas. They change nothing else: a tool file that lists its own `tools = [Tool(...)]` keeps what it set, and so do the tools passed to `build_agent(tools=[...])`, the tools of `gwenflow.tools` named in `capabilities`, the tools of the skills' scripts and the MCP tools. The frontmatter of a subagent's `AGENT.md` takes the two keys for its own tools, and `build_agent(typed_tool_schemas=..., validate_tool_arguments=...)` replaces those of the harness. Without the keys the schemas are those of before.
 
 ```python
 agent = Agent.from_harness("my_harness")

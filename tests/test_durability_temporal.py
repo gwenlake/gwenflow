@@ -1674,6 +1674,92 @@ def test_a_hidden_tool_called_in_a_durable_run_is_answered_as_unknown():
     assert not _tool_requests(history)
 
 
+SENT_TOOLS = []
+"""What the model of `described` was sent for each request: (name, description, parameters) per tool."""
+
+
+class DescribedChat(RateChat):
+    async def ainvoke(self, input=None, **kw):
+        SENT_TOOLS.append([(t.name, t.description, t.parameters) for t in self.tools or []])
+        return await super().ainvoke(input, **kw)
+
+
+def describe_for_the_client(ctx: RunContext[dict], tools: list) -> list:
+    """Before the first tool result, describes `get_currency_rate` for the client of the run."""
+    if any(m.role == "tool" for m in ctx.messages):
+        return tools
+    for tool in tools:
+        if tool.name == "get_currency_rate":
+            tool.description = f"Exchange rate for {ctx.deps['client']} (one of {len(tools)} tools)."
+            tool.parameters["properties"]["currency"]["enum"] = ["EUR", "USD"]
+    return list(reversed(tools))
+
+
+described = Agent(
+    name="described",
+    llm=DescribedChat(model="gpt-5-mini", context_window=128000),
+    tools=[Tool(get_currency_rate), Tool(get_rate)],
+    prepare_tools=describe_for_the_client,
+    history=_history(),
+    durability=TemporalDurability(),
+)
+
+
+@workflow.defn
+class DescribedWorkflow(AgentWorkflow):
+    __gwenflow_agents__ = [described]
+
+    @workflow.run
+    async def run(self, client: str) -> str:
+        return (await self.run_agent(described, "Taux EUR ?", deps={"client": client})).content
+
+
+def test_a_definition_changed_by_prepare_tools_reaches_the_model_of_a_durable_run():
+    SENT_TOOLS.clear()
+    original = ("get_currency_rate", "Exchange rate for a currency.", {"currency": {"type": "string"}})
+
+    async def go():
+        async with await _env() as env:
+            opts = _options(DescribedWorkflow)
+            async with Worker(env.client, task_queue="q", **opts):
+                out = await env.client.execute_workflow(
+                    DescribedWorkflow.run,
+                    "ACME",
+                    id="wf-described",
+                    task_queue="q",
+                    execution_timeout=timedelta(seconds=40),
+                )
+                history = await env.client.get_workflow_handle("wf-described").fetch_history()
+                await Replayer(workflows=opts["workflows"], workflow_runner=opts["workflow_runner"]).replay_workflow(
+                    history
+                )
+                return out, history
+
+    content, history = asyncio.run(go())
+
+    assert content == "1 EUR = 1.08 USD"
+    first, second = SENT_TOOLS
+    # The function saw both tools, and its order and its changes are what the model was sent.
+    assert [name for name, _, _ in first] == ["get_rate", "get_currency_rate"]
+    name, description, parameters = first[1]
+    assert description == "Exchange rate for ACME (one of 2 tools)."
+    assert parameters["properties"] == {"currency": {"type": "string", "enum": ["EUR", "USD"]}}
+    # The next request starts again from the tool, and the worker's own tool was never changed.
+    assert [(n, d, p["properties"]) for n, d, p in second] == [original, ("get_rate", "Current EUR/USD rate.", {})]
+    tool = described.tools[0]
+    assert (tool.name, tool.description, tool.parameters["properties"]) == original
+    # Only the request of the turn that changed a definition carries one.
+    requests = []
+    for event in history.events:
+        if event.HasField("activity_task_scheduled_event_attributes"):
+            attributes = event.activity_task_scheduled_event_attributes
+            if attributes.activity_type.name.endswith("__model_request"):
+                requests.extend(DataConverter.default.payload_converter.from_payloads(attributes.input.payloads))
+    assert [d["name"] for d in requests[0]["tool_definitions"]] == ["get_currency_rate"]
+    assert "tool_definitions" not in requests[1]
+    assert CALLS["tool"] == 1
+
+
 # ---------------------------------------------------------------------------
 # ModelRetry in a tool, and output validators
 # ---------------------------------------------------------------------------
@@ -1991,7 +2077,7 @@ CHECKED_AGENT = Agent(
     name="checked",
     llm=CheckedChat(model="gpt-5-mini", context_window=128000),
     instructions="You count years.",
-    tools=[Tool(add_year, strict_schema=True, validate_arguments=True)],
+    tools=[Tool(add_year, typed_schema=True, validate_arguments=True)],
     dynamic_instructions=turn_note,
     history=_history(),
     durability=TemporalDurability(),

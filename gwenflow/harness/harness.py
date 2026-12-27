@@ -161,6 +161,7 @@ class Harness:
         """The harness of a definition: its capabilities read, its tools and skills loaded."""
         harness = cls(path=path, config=config)
         tools = _read_tools(path / "tools") if path.is_dir() else []
+        tools = _with_schemas(tools, config.typed_tool_schemas, config.validate_tool_arguments)
         harness.functions = _read_functions(path / "functions") if path.is_dir() else {}
         _controls(config, harness.functions, where, in_directory=path.is_dir())
         skills_options = SkillsCapability()
@@ -242,7 +243,11 @@ class Harness:
             "description": self.config.description,
             "instructions": self.instructions(variables, skills=skills) or None,
             "llm": backend,
-            "tools": list(self.tools),
+            "tools": _with_schemas(
+                self.tools,
+                agent_kwargs.get("typed_tool_schemas", self.config.typed_tool_schemas),
+                agent_kwargs.get("validate_tool_arguments", self.config.validate_tool_arguments),
+            ),
             "skills": self._loaded_skills(skills),
             "team": [self._build_subagent(sub, backend, variables, skills) for sub in self.subagents] or None,
             "mcp_servers": [_mcp_server(server, self.directory) for server in self.mcp_servers],
@@ -280,7 +285,7 @@ class Harness:
             description=sub.config.description,
             instructions=_join(instructions, self._inline_skills(skills)) or None,
             llm=backend,
-            tools=list(sub.tools),
+            tools=_with_schemas(sub.tools, sub.config.typed_tool_schemas, sub.config.validate_tool_arguments),
             skills=self._loaded_skills(skills),
             **params,
         )
@@ -446,6 +451,32 @@ def _read_subagents(folder: Path, harness_tools: List[BaseTool]) -> List[Subagen
     return subagents
 
 
+WRAPPED = "_harness_function"
+"""Set on the tools the harness made itself from a function of ``tools/*.py``."""
+
+
+def _wrap(function: Callable, **options: Any) -> Tool:
+    tool = Tool(function, **options)
+    setattr(tool, WRAPPED, True)
+    return tool
+
+
+def _with_schemas(tools: List[BaseTool], typed: bool, validate: bool) -> List[BaseTool]:
+    """``tools`` for an agent whose definition sets ``typed_tool_schemas`` and ``validate_tool_arguments``.
+
+    The tools the harness wrapped itself are wrapped again when their schema or their
+    validation is not what is asked; every other tool is kept as it is: a ``Tool`` a tool
+    file built, a tool of `gwenflow.tools`. Validating implies a typed schema.
+    """
+    typed, validate = bool(typed) or bool(validate), bool(validate)
+    return [
+        _wrap(tool.function, typed_schema=typed, validate_arguments=validate)
+        if getattr(tool, WRAPPED, False) and (tool.typed_schema, tool.validate_arguments) != (typed, validate)
+        else tool
+        for tool in tools
+    ]
+
+
 def _read_tools(folder: Path) -> List[BaseTool]:
     """``tools/*.py``: a module-level ``tools`` list, else every public annotated and documented function."""
     if not folder.is_dir():
@@ -461,7 +492,7 @@ def _read_tools(folder: Path) -> List[BaseTool]:
             continue
         for fn_name, fn in inspect.getmembers(module, inspect.isfunction):
             if not fn_name.startswith("_") and fn.__module__ == module.__name__ and fn.__doc__ and fn.__annotations__:
-                tools.append(Tool(fn))
+                tools.append(_wrap(fn))
     return tools
 
 
@@ -523,6 +554,10 @@ def _controls(config: Any, functions: Dict[str, Callable], where: str, *, in_dir
         params["output_history"] = config.output_history
     if config.on_output_invalid:
         params["on_output_invalid"] = _function(functions, config.on_output_invalid, f"{where}: on_output_invalid")
+    if config.typed_tool_schemas:  # the defaults of `@agent.tool` on the agent
+        params["typed_tool_schemas"] = True
+    if config.validate_tool_arguments:
+        params["validate_tool_arguments"] = True
     return params
 
 

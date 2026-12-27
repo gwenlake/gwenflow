@@ -5,8 +5,8 @@ frontmatter) and the frontmatter of ``subagents/<name>/AGENT.md``. Shared with P
 ``model``, ``name``, ``description``, ``instructions``, ``model_settings``, ``capabilities``,
 ``output_schema``, ``metadata``. Added by gwenflow: ``version``, ``templating``, ``max_turns``,
 ``guardrails``, ``knowledge``, ``tool_guidance``, ``long_term_memory``, and the controls of a run:
-``dynamic_instructions``, ``prepare_tools``, ``output_validators``, ``output_retries``, ``on_output_invalid``, ``output_history``. Unknown keys
-are refused.
+``dynamic_instructions``, ``prepare_tools``, ``output_validators``, ``output_retries``, ``on_output_invalid``, ``output_history``,
+and the schema of its tools: ``typed_tool_schemas``, ``validate_tool_arguments``. Unknown keys are refused.
 """
 
 from typing import Any, Dict, List, Literal, Optional, Union
@@ -119,6 +119,14 @@ class _Settings(_Strict):
     output_history: Optional[Literal["returned", "model"]] = None
     """gwenflow: the text of an accepted answer the history keeps: ``returned`` (the default), what the
     validators made of it; ``model``, what the model wrote."""
+    typed_tool_schemas: bool = False
+    """gwenflow: the schemas of the functions of ``tools/*.py`` follow their annotations
+    (``List[str]`` is an array, ``Optional[int]`` an integer). For the functions the harness wraps
+    itself: a tool file that builds its own ``Tool(...)`` objects keeps what it set, and so do the
+    tools given in code, those of the skills' scripts and the MCP tools."""
+    validate_tool_arguments: bool = False
+    """gwenflow: the arguments the model sends to the same functions are validated against their
+    annotations before the tool runs. Implies ``typed_tool_schemas``."""
 
     @field_validator("output_validators", mode="before")
     @classmethod

@@ -121,6 +121,8 @@ def harness_check(path):
     table.add_row("dynamic_instructions", h.config.dynamic_instructions or "-")
     table.add_row("prepare_tools", h.config.prepare_tools or "-")
     table.add_row("output validators", ", ".join(h.config.output_validators) or "-")
+    schemas = [k for k in ("typed_tool_schemas", "validate_tool_arguments") if getattr(h.config, k)]
+    table.add_row("tool schemas", ", ".join(schemas) or "-")
     console.print(table)
 
 

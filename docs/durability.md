@@ -186,7 +186,10 @@ class Ledger(AgentWorkflow):
 - **`dynamic_instructions` runs in the workflow**, before each model request, under the
   same rules as `prepare_tools` below.
 - **`prepare_tools` runs in the workflow**, before each model request, and the
-  `model_request` activity is sent the names of the tools it kept. Like any workflow
+  `model_request` activity is sent the names of the tools it kept. It receives the
+  same `ToolDefinition` copies as outside a workflow; a description or parameters it
+  changed travel with that request (`tool_definitions`), and only then, so a function
+  that only filters sends the same request as before. Like any workflow
   code it is replayed: it must be deterministic and do no I/O, so it decides from
   `ctx.deps` (the serializable value, not what `deps_factory` returns) and
   `ctx.messages`. Adding `prepare_tools` to an agent, or changing what it returns,

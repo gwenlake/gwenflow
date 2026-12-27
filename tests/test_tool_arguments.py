@@ -7,7 +7,7 @@ calls again. Without the option a tool receives what the model sent, as before.
 
 import asyncio
 import enum
-from typing import List, Literal, Optional
+from typing import Dict, List, Literal, Optional, Sequence, Set, Tuple
 
 import pytest
 from pydantic import BaseModel, Field
@@ -177,7 +177,7 @@ def test_the_model_reads_what_is_wrong_and_calls_again(path):
     model = ScriptedModel(
         [tool_call("total", prefixes="70", year="soon"), tool_call("total", prefixes=["70"], year="2025"), "1 250 €"]
     )
-    agent = Agent(llm=model, tools=[Tool(total, strict_schema=True, validate_arguments=True, max_retries=1)])
+    agent = Agent(llm=model, tools=[Tool(total, typed_schema=True, validate_arguments=True, max_retries=1)])
 
     response = _run(agent, path)
 
@@ -225,7 +225,132 @@ def test_the_agent_sets_the_default_of_its_decorator():
     assert [t.validate_arguments for t in plain.tools] == [False, True]
 
 
-def test_the_schema_sent_to_the_model_does_not_depend_on_the_option():
-    assert Tool(total, validate_arguments=True).parameters == Tool(total).parameters
-    strict = Tool(total, strict_schema=True)
-    assert Tool(total, strict_schema=True, validate_arguments=True).parameters == strict.parameters
+# ---------------------------------------------------------------------------
+# Validating implies a typed schema: the model is asked for what the validation accepts
+# ---------------------------------------------------------------------------
+
+
+def test_the_schema_of_a_validating_tool_is_typed():
+    typed, default = Tool(total, typed_schema=True), Tool(total)
+    assert typed.parameters != default.parameters
+    validating = Tool(total, validate_arguments=True)
+    assert validating.typed_schema is True and validating.parameters == typed.parameters
+    assert Tool(total, typed_schema=True, validate_arguments=True).parameters == typed.parameters
+    # A typed schema without validation stays possible, and the default is unchanged.
+    assert typed.validate_arguments is False
+    assert default.typed_schema is False and default.validate_arguments is False
+
+
+def test_a_validating_tool_class_has_a_typed_schema():
+    class TotalTool(BaseTool):
+        name: str = "total"
+        description: str = "Total."
+
+        def _run(self, prefixes: List[str], year: Optional[int] = None) -> str:
+            return "1 250"
+
+    assert TotalTool().typed_schema is False
+    assert TotalTool().parameters["properties"]["prefixes"] == {"type": "string"}
+    validating = TotalTool(validate_arguments=True)
+    assert validating.typed_schema is True
+    assert validating.parameters["properties"]["prefixes"] == {"type": "array", "items": {"type": "string"}}
+    with pytest.raises(ValueError, match="`validate_arguments=True` needs a typed schema"):
+        TotalTool(typed_schema=False, validate_arguments=True)
+
+
+def test_validating_without_a_typed_schema_is_refused_when_the_tool_is_built():
+    with pytest.raises(ValueError) as refused:
+        Tool(total, typed_schema=False, validate_arguments=True)
+    message = str(refused.value)
+    assert message.startswith("Tool 'total': `validate_arguments=True` needs a typed schema")
+    assert "would be refused for sending one" in message  # it says why
+    Tool(total, typed_schema=False)  # written out without validation: the default schema, as before
+
+
+def test_the_agent_default_gives_typed_schemas_to_the_tools_it_wraps():
+    agent = Agent(llm=ScriptedModel([]), validate_tool_arguments=True)
+
+    @agent.tool
+    def inherited(prefixes: List[str]) -> str:
+        """Doc."""
+
+    @agent.tool(validate_arguments=False)
+    def opted_out(prefixes: List[str]) -> str:
+        """Doc."""
+
+    by_name = {t.name: t for t in agent.tools}
+    assert by_name["inherited"].typed_schema is True and by_name["inherited"].validate_arguments is True
+    assert by_name["inherited"].parameters["properties"]["prefixes"] == {"type": "array", "items": {"type": "string"}}
+    assert by_name["opted_out"].typed_schema is False
+    assert by_name["opted_out"].parameters["properties"]["prefixes"] == {"type": "string"}
+    with pytest.raises(ValueError, match="needs a typed schema"):
+        agent.tool(typed_schema=False)(total)
+
+    plain = Agent(llm=ScriptedModel([]))
+
+    @plain.tool(validate_arguments=True)
+    def asked(prefixes: List[str]) -> str:
+        """Doc."""
+
+    assert plain.tools[0].typed_schema is True
+
+
+class Line(BaseModel):
+    account: str
+    amount: float = 0.0
+
+
+def every_mapped_type(
+    text: str,
+    count: int,
+    rate: float,
+    flag: bool,
+    items: list,
+    data: dict,
+    prefixes: List[str],
+    years: Sequence[int],
+    unique: Set[str],
+    pair: Tuple[int, ...],
+    amounts: Dict[str, float],
+    year: Optional[int],
+    mode: Literal["debit", "credit"],
+    side: Side,
+    period: Period,
+    lines: List[Line],
+) -> str:
+    """Every kind of annotation a typed schema maps."""
+    return "ok"
+
+
+def _example(schema: dict, definitions: dict) -> object:
+    """A value a model that follows `schema` sends."""
+    if "$ref" in schema:
+        return _example(definitions[schema["$ref"].rsplit("/", 1)[1]], definitions)
+    if "enum" in schema:
+        return schema["enum"][-1]
+    kind = schema.get("type")
+    if kind == "array":
+        return [_example(schema["items"], definitions)] * 2 if "items" in schema else ["a", 1]
+    if kind == "object":
+        if "properties" in schema:
+            return {key: _example(value, definitions) for key, value in schema["properties"].items()}
+        extra = schema.get("additionalProperties")
+        return {"k": _example(extra, definitions)} if isinstance(extra, dict) else {"k": "v"}
+    return {"string": "text", "integer": 3, "number": 2.5, "boolean": True}[kind]
+
+
+MAPPED = list(Tool(every_mapped_type, validate_arguments=True).parameters["properties"])
+
+
+@pytest.mark.parametrize("name", MAPPED)
+def test_what_the_schema_describes_is_never_refused(name):
+    """One case per mapped type: a model that sends what it was told to is accepted."""
+    tool = Tool(every_mapped_type, validate_arguments=True)
+    properties = tool.parameters["properties"]
+    definitions = {**tool.parameters.get("$defs", {}), **properties[name].get("$defs", {})}
+    assert properties[name] != {"type": "string"} or name == "text"  # typed, not the default "string"
+    arguments = {key: _example(schema, definitions) for key, schema in properties.items()}
+    assert tool._validated(arguments).keys() == arguments.keys()
+    # And the default schema of the same function would have had the model refused.
+    if name not in ("text", "count", "rate", "flag", "items", "data"):
+        assert Tool(every_mapped_type).parameters["properties"][name] == {"type": "string"}
