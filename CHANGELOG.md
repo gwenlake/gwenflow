@@ -16,6 +16,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `retry` (the attempt number of the call). Function tools, `BaseTool` subclasses, harness tools
   and skill script tools can take it; a teammate or a sub-agent receives the same `deps`. Nothing
   changes for an agent that passes no `deps` and for a tool that takes no context.
+- Harness: `prepare_tools`, `output_validators`, `output_retries` and `on_output_invalid` in
+  `harness.yaml` and in the frontmatter of a subagent's `AGENT.md`. They name functions of the new
+  `functions/*.py` folder of a harness (`file.function`), which are never offered to the model; a
+  name that matches no function is refused when the harness is loaded. `Harness.functions` holds
+  them, and `gwenflow harness check` lists the controls. A harness without these keys is unchanged.
 - Output validators: `Agent(output_validators=[...], output_retries=1, on_output_invalid=...)` and
   `@agent.output_validator`. A validator receives the final answer (the text, or the parsed object
   with a `response_model`) and returns it, rewritten or not; raising `ModelRetry(message)` sends

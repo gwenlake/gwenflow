@@ -534,8 +534,10 @@ my_harness/
 ├── output_schema.json        # or `output_schema` in harness.yaml
 ├── skills/<name>/SKILL.md
 ├── subagents/<name>/AGENT.md # team members: frontmatter = definition, body = instructions
-└── tools/*.py                # a module-level `tools` list, else every public function
-                              # with a docstring and type annotations
+├── tools/*.py                # a module-level `tools` list, else every public function
+│                             # with a docstring and type annotations
+└── functions/*.py            # the functions named by `prepare_tools`, `output_validators`
+                              # and `on_output_invalid`; never offered to the model
 ```
 
 ```yaml
@@ -560,6 +562,11 @@ capabilities:
 long_term_memory:                  # the memory the agent writes itself, across conversations
   path: .memories/{{ user_id }}
   always: [/memories/user/MEMORY.md]
+prepare_tools: gating.prepare      # functions/gating.py: the tools offered on each turn
+output_validators:                 # functions/figures.py: checks on the final answer, in order
+  - figures.cite_figures
+output_retries: 2                  # corrections the validators may ask for (default 1)
+on_output_invalid: figures.fallback   # the text returned when the answer is refused to the end
 metadata: {}                       # free keys for your application
 ```
 
@@ -574,7 +581,25 @@ harness = Harness.load("my_harness")                        # read once,
 agent = harness.build_agent(variables={"user_id": "u42"})   # one agent per run
 ```
 
-`{{ name }}` in the prompt is replaced by `variables` (`date` and `datetime` are always defined); with `templating: jinja` in `harness.yaml` (extra `gwenflow[harness]`), the prompt parts and the subagents' instructions are Jinja templates, which also see `skills`, the names of the skills the agent is built with (`{% if 'quote' in skills %}`). `build_agent(only_skills=[...])` keeps the harness skills of these names, for the features of a user or a tenant; `- Skills: {script_tools: false}` leaves the tools of the skills' `scripts/` to the application, which passes them to `build_agent(tools=...)`. The model runs on a copy of the `llm` given in code (key, base URL, headers), else on `ChatGwenlake`. What the code passes wins over the files; `tools`, `skills`, `team` and `mcp_servers` are added to the harness ones. `knowledge` holds fixed facts written by the authors; `long_term_memory` is what the agent writes itself (call `await agent.memory.aload()` before a run and `aflush()` after). Unknown keys and unknown capabilities are refused. `gwenflow harness check <path>` loads a harness and lists what it holds; a flow runs one with `harness: <path>` in a `gwenflow.Agent` node.
+`{{ name }}` in the prompt is replaced by `variables` (`date` and `datetime` are always defined); with `templating: jinja` in `harness.yaml` (extra `gwenflow[harness]`), the prompt parts and the subagents' instructions are Jinja templates, which also see `skills`, the names of the skills the agent is built with (`{% if 'quote' in skills %}`). `build_agent(only_skills=[...])` keeps the harness skills of these names, for the features of a user or a tenant; `- Skills: {script_tools: false}` leaves the tools of the skills' `scripts/` to the application, which passes them to `build_agent(tools=...)`. The model runs on a copy of the `llm` given in code (key, base URL, headers), else on `ChatGwenlake`. What the code passes wins over the files; `tools`, `skills`, `team` and `mcp_servers` are added to the harness ones. `knowledge` holds fixed facts written by the authors; `long_term_memory` is what the agent writes itself (call `await agent.memory.aload()` before a run and `aflush()` after). Unknown keys and unknown capabilities are refused.
+
+The controls of a run ([`prepare_tools`](#choosing-the-tools-of-each-turn), [output validators](#checking-the-final-answer)) are plain functions in `functions/*.py`, written as for an `Agent` built in code. A definition names one `file.function` (`function` alone when one file only defines it); a name that matches no function is refused when the harness is loaded. The frontmatter of a subagent's `AGENT.md` takes the same four keys. `build_agent(output_validators=[...])` adds validators after those of the harness; `prepare_tools`, `output_retries` and `on_output_invalid` passed in code replace the harness ones. An agent file has no `functions/` folder: pass the functions to `build_agent`. The functions read the state of the run in `ctx.deps`, so pass `deps` to the run:
+
+```python
+# functions/gating.py
+from gwenflow import RunContext
+
+
+def prepare(ctx: RunContext[Session], tools: list) -> list:
+    return tools if ctx.deps.documents else [t for t in tools if t.name != "read_document"]
+```
+
+```python
+agent = Agent.from_harness("my_harness")
+response = agent.run("What is the result?", deps=session)
+```
+
+`gwenflow harness check <path>` loads a harness and lists what it holds; a flow runs one with `harness: <path>` in a `gwenflow.Agent` node.
 
 ## Multi-Agent Orchestration
 
