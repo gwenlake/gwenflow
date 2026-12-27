@@ -173,6 +173,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- An agent no longer fails without network access because of token counting. tiktoken downloads
+  its encoding on first use, and the memory buffers count with it by default, so a run failed in
+  a container or an air-gapped deployment. `num_tokens_from_string` (and
+  `num_tokens_from_messages`) now fall back to an estimate from the length of the text, 3
+  characters per token, with one warning; the download is tried once per process. An unknown
+  encoding name still raises `ValueError`. With the encoding available, counts are unchanged.
 - `max_tokens` and `max_completion_tokens` work with OpenAI's reasoning models: `ChatOpenAI` sent both as
   `max_tokens`, which these models refuse.
 - Durable agents (Temporal): activities no longer retry forever. Temporal's default retry
