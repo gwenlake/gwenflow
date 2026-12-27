@@ -16,6 +16,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `retry` (the attempt number of the call). Function tools, `BaseTool` subclasses, harness tools
   and skill script tools can take it; a teammate or a sub-agent receives the same `deps`. Nothing
   changes for an agent that passes no `deps` and for a tool that takes no context.
+- Tool schemas that follow the annotations, opt-in: `Tool(function, strict_schema=True)`,
+  `BaseTool` subclasses (`MyTool(strict_schema=True)`), `@agent.tool(strict_schema=True)`, and
+  `Agent(strict_tool_schemas=True)` as the default of `@agent.tool`. Also
+  `function_to_json_schema(..., strict=True)`. `List[X]` and the other sequences become arrays of
+  X, `Dict[str, X]` an object, `Optional[X]` X, `Literal` and `Enum` an `enum`, a pydantic model
+  or a dataclass its JSON schema. Arguments are passed as the model sent them, without
+  conversion. **The default is unchanged in this release** (everything but the bare types is sent
+  as `"string"`) **and becomes `True` in the next minor version**: see "Tool schemas that follow
+  the annotations" in the README for the migration check.
 - Harness: `prepare_tools`, `output_validators`, `output_retries` and `on_output_invalid` in
   `harness.yaml` and in the frontmatter of a subagent's `AGENT.md`. They name functions of the new
   `functions/*.py` folder of a harness (`file.function`), which are never offered to the model; a

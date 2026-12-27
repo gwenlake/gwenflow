@@ -1,16 +1,21 @@
 import asyncio
+import collections.abc
 import contextvars
+import dataclasses
+import enum
 import inspect
 import itertools
 import json
 import re
+import types
+import typing
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import Any, Iterator
 
-from pydantic import BaseModel
+from pydantic import BaseModel, TypeAdapter
 from tenacity import RetryError, retry, retry_if_not_exception_type, stop_after_attempt, wait_exponential
 
 from gwenflow.exceptions import ModelRetry
@@ -113,8 +118,110 @@ def _parse_docstring(func) -> tuple[str, dict[str, str]]:
     return summary, google_params
 
 
-def function_to_json_schema(func, name: str = None, description: str = None) -> dict:
+_JSON_TYPES = {str: "string", int: "integer", float: "number", bool: "boolean"}
+_ARRAYS = (list, tuple, set, frozenset, collections.abc.Sequence, collections.abc.Set, collections.abc.Iterable)
+_OBJECTS = (dict, collections.abc.Mapping)
+_ANYTHING = (Any, object)
+
+
+def _enum_schema(values: list) -> dict | None:
+    """`{"type": ..., "enum": [...]}` for values of one JSON type; `None` for mixed or other values."""
+    kinds = {type(value) for value in values}
+    if len(kinds) != 1 or next(iter(kinds)) not in _JSON_TYPES:
+        return None
+    return {"type": _JSON_TYPES[kinds.pop()], "enum": values}
+
+
+def _inline_refs(schema: Any, definitions: dict, seen: tuple = ()) -> Any:
+    """A pydantic JSON schema with its `$ref`s replaced by what they point to.
+
+    The schema of a parameter sits inside the schema of the tool, where a
+    pointer to its own `$defs` would lead nowhere. A model that contains
+    itself cannot be written out: that part is left as a plain object.
+    """
+    if isinstance(schema, list):
+        return [_inline_refs(item, definitions, seen) for item in schema]
+    if not isinstance(schema, dict):
+        return schema
+    reference = schema.get("$ref")
+    if isinstance(reference, str) and reference.startswith("#/$defs/"):
+        name = reference[len("#/$defs/") :]
+        if name in seen or name not in definitions:
+            return {"type": "object"}
+        rest = {key: value for key, value in schema.items() if key != "$ref"}
+        return {**_inline_refs(definitions[name], definitions, (*seen, name)), **_inline_refs(rest, definitions, seen)}
+    return {key: _inline_refs(value, definitions, seen) for key, value in schema.items() if key != "$defs"}
+
+
+def _model_schema(annotation: Any) -> dict | None:
+    """The JSON schema of a pydantic model or of a dataclass."""
+    try:
+        if issubclass(annotation, BaseModel):
+            schema = annotation.model_json_schema()
+        else:
+            schema = TypeAdapter(annotation).json_schema()
+    except Exception:
+        return None
+    return _inline_refs(schema, schema.get("$defs", {}))
+
+
+def _annotation_schema(annotation: Any) -> dict | None:
+    """The JSON schema an annotation describes, or `None` when it says nothing usable."""
+    if annotation in _JSON_TYPES:
+        return {"type": _JSON_TYPES[annotation]}
+    if annotation is type(None):
+        return {"type": "null"}
+    origin = typing.get_origin(annotation)
+    args = typing.get_args(annotation)
+
+    if origin is typing.Annotated:
+        return _annotation_schema(args[0])
+    if origin is typing.Union or origin is types.UnionType:
+        real = [arg for arg in args if arg is not type(None)]
+        return _annotation_schema(real[0]) if len(real) == 1 else None  # `Optional[X]`; a real union says nothing
+    if origin is typing.Literal:
+        return _enum_schema([value for value in args if value is not None])
+
+    container = origin or annotation
+    if isinstance(container, type):
+        if origin is None and issubclass(container, enum.Enum):
+            return _enum_schema([member.value for member in container])
+        if origin is None and (issubclass(container, BaseModel) or dataclasses.is_dataclass(container)):
+            return _model_schema(container)
+        if issubclass(container, (str, bytes)):
+            return None
+        if issubclass(container, _OBJECTS):
+            schema: dict = {"type": "object"}
+            if len(args) == 2 and args[0] is str and args[1] not in _ANYTHING:
+                schema["additionalProperties"] = _annotation_schema(args[1]) or {"type": "string"}
+            return schema
+        if issubclass(container, _ARRAYS):
+            schema = {"type": "array"}
+            items = [arg for arg in args if arg is not Ellipsis]
+            if len(items) == 1 and items[0] not in _ANYTHING:  # `List[X]`, `Tuple[X, ...]`
+                schema["items"] = _annotation_schema(items[0]) or {"type": "string"}
+            return schema
+    return None
+
+
+def _resolved_annotations(func) -> dict:
+    """The annotations of `func` with those written as text resolved, when they can be."""
+    try:
+        return typing.get_type_hints(func, include_extras=True)
+    except Exception:
+        return {}
+
+
+def function_to_json_schema(func, name: str = None, description: str = None, strict: bool = False) -> dict:
     """Convert a Python function into an OpenAI-compatible tool schema.
+
+    By default only the bare types `str`, `int`, `float`, `bool`, `list` and
+    `dict` are told to the model; every other annotation is sent as
+    `"string"`. With ``strict=True`` the schema follows the annotations:
+    `List[X]` and the other sequences are arrays of X, `Dict[str, X]` an
+    object, `Optional[X]` is X, `Literal` and `Enum` are an `enum`, a pydantic
+    model or a dataclass its JSON schema. A union of several types, a
+    parameter without annotation and anything else stay `"string"`.
 
     Parameter descriptions are resolved in priority order:
       1. pydantic Field(description=...) as the parameter default
@@ -143,6 +250,7 @@ def function_to_json_schema(func, name: str = None, description: str = None) -> 
 
     doc_summary, doc_params = _parse_docstring(func)
     context_param = context_parameter(func)
+    resolved = _resolved_annotations(func) if strict else {}
 
     parameters = {}
     for param in signature.parameters.values():
@@ -159,6 +267,8 @@ def function_to_json_schema(func, name: str = None, description: str = None) -> 
             param_desc = doc_params.get(param.name, "")
 
         entry: dict = {"type": param_type}
+        if strict:
+            entry = dict(_annotation_schema(resolved.get(param.name, param.annotation)) or entry)
         if param_desc:
             entry["description"] = param_desc
         parameters[param.name] = entry
@@ -212,12 +322,17 @@ class BaseTool(ABC):
     """The agent runs the tool only after the user approved the call, and runs it once:
     `max_retries` is ignored, since a failure after the side effect (a write that timed
     out) would repeat a change the user approved a single time."""
+    strict_schema: bool = field(default=False, kw_only=True)
+    """The schema sent to the model follows the annotations (`List[str]` is an array of
+    strings, `Optional[int]` an integer, `Literal` an enum) instead of sending as
+    `"string"` everything but the bare types. The tool then receives what the schema
+    says: a list, an integer. See `function_to_json_schema`."""
     _context_param: str | None = field(default=None, init=False, repr=False)
     """Name of the parameter that takes the `RunContext`, when the tool asks for one."""
 
     def __post_init__(self):
         self._context_param = context_parameter(self._run)
-        self.function_schema = function_to_json_schema(self._run)
+        self.function_schema = function_to_json_schema(self._run, strict=self.strict_schema)
         if self.name is None:
             self.name = self.function_schema["function"]["name"]
         if self.description is None:
@@ -344,6 +459,7 @@ class Tool(BaseTool):
         max_results: int = 50,
         max_retries: int | None = 3,
         requires_approval: bool = False,
+        strict_schema: bool = False,
     ):
         self.function = function
         self.name = name
@@ -353,12 +469,13 @@ class Tool(BaseTool):
         self.max_results = max_results
         self.max_retries = max_retries
         self.requires_approval = requires_approval
+        self.strict_schema = strict_schema
         self.__post_init__()
 
     def __post_init__(self):
         if self.function is not None:
             self._context_param = context_parameter(self.function)
-            self.function_schema = function_to_json_schema(self.function)
+            self.function_schema = function_to_json_schema(self.function, strict=self.strict_schema)
             if self.name is None:
                 self.name = self.function_schema["function"]["name"]
             if self.description is None:

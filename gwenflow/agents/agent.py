@@ -328,6 +328,11 @@ class Agent:
     mcp_servers: List[MCPServer] = field(default_factory=list)
     """A list of MCP servers that the agent can use."""
 
+    strict_tool_schemas: bool = field(default=False, kw_only=True)
+    """The default `strict_schema` of the tools this agent wraps itself, with `@agent.tool`.
+    A tool built elsewhere (`Tool(function)`, a `BaseTool`, the tools of a skill or of a
+    harness) carries its own setting."""
+
     tool_choice: Literal["auto", "required", "none"] | str | None = None
     """The tool choice to use when calling the model."""
 
@@ -1091,14 +1096,18 @@ class Agent:
             self._pending_delegation_usage = AgentUsage()
         return drained
 
-    def tool(self, func: Optional[Callable] = None, *, requires_approval: bool = False) -> Callable:
+    def tool(
+        self, func: Optional[Callable] = None, *, requires_approval: bool = False, strict_schema: Optional[bool] = None
+    ) -> Callable:
         """Decorator that registers a function as a tool on this agent instance.
 
         Use it bare (`@agent.tool`) or with options (`@agent.tool(requires_approval=True)`).
+        `strict_schema` is the one of `Tool`; left out, it is the agent's `strict_tool_schemas`.
         """
+        strict = self.strict_tool_schemas if strict_schema is None else strict_schema
 
         def register(func: Callable) -> Callable:
-            self.tools = list(self.tools) + [Tool(func, requires_approval=requires_approval)]
+            self.tools = list(self.tools) + [Tool(func, requires_approval=requires_approval, strict_schema=strict)]
             self.llm.tools = self._llm_tools(self.tools)
             self.llm.tool_choice = self.tool_choice
             return func

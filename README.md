@@ -285,6 +285,35 @@ A tool can raise `ModelRetry` too: the message is the result of the tool call, w
 
 `response.finish_reason` tells how the run ended: `"output_invalid"` when the output validators refused the final answer, `"stop"`, `"length"` when the final answer was cut by the model's output token limit, `"content_filter"` when the provider's filter stopped it (`content` holds what was produced in both cases; a run whose tool calls are cut twice in a row also ends with `"length"`), `"max_turns"`, `"approval_required"` or `"interrupted"`.
 
+### Tool schemas that follow the annotations
+
+The schema of a tool is built from the annotations of its function. By default only the bare types `str`, `int`, `float`, `bool`, `list` and `dict` are told to the model: every other annotation is sent as `"string"`. `strict_schema=True` makes the schema follow the annotations:
+
+```python
+def total(prefixes: List[str], year: Optional[int] = None, mode: Literal["debit", "credit"] = "debit"): ...
+
+# by default
+{"prefixes": {"type": "string"}, "year": {"type": "string"}, "mode": {"type": "string"}}
+
+# Tool(total, strict_schema=True)
+{"prefixes": {"type": "array", "items": {"type": "string"}},
+ "year": {"type": "integer"},
+ "mode": {"type": "string", "enum": ["debit", "credit"]}}
+```
+
+| Annotation | With `strict_schema=True` |
+|---|---|
+| `List[X]`, `list[X]`, `Sequence[X]`, `Set[X]`, `Tuple[X, ...]` | an array of X |
+| `Dict[str, X]` | an object whose values are X |
+| `Optional[X]`, `X \| None` | X; not required when the default is `None` |
+| `Literal[...]`, an `Enum` | an `enum` of the values, with their type |
+| a pydantic model, a dataclass | its JSON schema |
+| a union of several types, no annotation, anything else | `"string"`, as by default |
+
+- **Where to set it.** `Tool(function, strict_schema=True)`, `MyTool(strict_schema=True)` for a `BaseTool` subclass, `@agent.tool(strict_schema=True)`. `Agent(strict_tool_schemas=True)` is the default of `@agent.tool` on that agent; it does not rebuild the tools the agent is given. In a harness or a skill's scripts, list the tools yourself: `tools = [Tool(total, strict_schema=True)]`. MCP tools bring their own schema.
+- **What the function receives.** The arguments the model sent, parsed from JSON and passed as they are, in both modes: nothing is converted. With a strict schema an array arrives as a `list` and an integer as an `int`; an `Enum` parameter receives the value (`"credit"`), a model or a dataclass parameter a `dict`.
+- **The default is unchanged in this release and becomes `True` in the next minor version.** A tool written for the default parses text by hand (`"70, 706"`, `int(year)`); with a strict schema it would receive `["70", "706"]` and `2025`. To prepare, search your project for tools whose parameters are annotated with anything other than a bare type, then either adapt the function and set `strict_schema=True`, or keep its behaviour by setting `strict_schema=False` explicitly.
+
 ## Agents with Built-in Tools
 
 ```python

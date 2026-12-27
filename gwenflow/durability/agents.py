@@ -95,6 +95,7 @@ class _ActivityTool(BaseTool):
             function_schema=target.function_schema,
             max_retries=target.max_retries,
             requires_approval=target.requires_approval,
+            strict_schema=target.strict_schema,
             durability=durability,
         )
         tool._context_param = target._context_param  # the agent binds the run's context around the call
