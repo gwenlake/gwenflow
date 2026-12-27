@@ -1147,13 +1147,16 @@ class Agent:
 
         return asyncio.run(resolve())
 
-    def _output_checks(self, content: Optional[str], parsed: Any, valid: bool, retries_used: int):
+    def _output_checks(
+        self, content: Optional[str], parsed: Any, valid: bool, retries_used: int, context: Optional[RunContext] = None
+    ):
         """The steps of judging a final answer, shared by the sync and async paths.
 
         A generator: it yields each call whose result may have to be awaited,
-        is sent the result back, and returns the `_OutputVerdict`.
+        is sent the result back, and returns the `_OutputVerdict`. `context`
+        is given when the answer is judged away from the run (in an activity).
         """
-        context = replace(self._turn_context(), retry=retries_used)
+        context = replace(context or self._turn_context(), retry=retries_used)
         structured = self.response_model is not None
         correction = None
         if not valid:
@@ -1189,9 +1192,11 @@ class Agent:
             return output.model_dump_json()
         return None if output is None else json.dumps(output, ensure_ascii=False, default=str)
 
-    def _judge_output(self, content: Optional[str], parsed: Any, valid: bool, retries_used: int) -> _OutputVerdict:
+    def _judge_output(
+        self, content: Optional[str], parsed: Any, valid: bool, retries_used: int, context: Optional[RunContext] = None
+    ) -> _OutputVerdict:
         """Run the output validators on a final answer (synchronous runs)."""
-        steps = self._output_checks(content, parsed, valid, retries_used)
+        steps = self._output_checks(content, parsed, valid, retries_used, context)
         try:
             call = next(steps)
             while True:
@@ -1209,6 +1214,12 @@ class Agent:
         self, content: Optional[str], parsed: Any, valid: bool, retries_used: int
     ) -> _OutputVerdict:
         """Async twin of `_judge_output`: async validators are awaited on the caller's loop."""
+        if in_workflow() and self.durability is not None:
+            # Validators read the state of the conversation, often from a store: they run
+            # in an activity, never in workflow code, which is replayed and cannot do I/O.
+            return _OutputVerdict(
+                **await self.durability.judge_output(self, content, parsed, valid, retries_used, self._turn_context())
+            )
         steps = self._output_checks(content, parsed, valid, retries_used)
         try:
             call = next(steps)

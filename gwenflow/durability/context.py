@@ -15,7 +15,7 @@ from typing import Any, Callable, Dict, Optional
 
 from temporalio.exceptions import ApplicationError
 
-from gwenflow.types import RunContext
+from gwenflow.types import Message, RunContext
 
 UNAVAILABLE_FIELD = "RunContextFieldUnavailable"
 
@@ -65,6 +65,18 @@ def context_request(context: Optional[RunContext], tool_name: str) -> Dict[str, 
     }
 
 
+async def activity_deps(value: Any, deps_factory: Optional[Callable[[Any], Any]]) -> Any:
+    """The `deps` of an activity: what `deps_factory` makes of the value the workflow carries, or that value."""
+    if deps_factory is None:
+        return value
+    if inspect.iscoroutinefunction(deps_factory):
+        return await deps_factory(value)
+    deps = await asyncio.to_thread(deps_factory, value)
+    if inspect.isawaitable(deps):
+        deps = await deps
+    return deps
+
+
 async def activity_context(
     request: Dict[str, Any], deps_factory: Optional[Callable[[Any], Any]], attempt: int
 ) -> RunContext:
@@ -74,20 +86,26 @@ async def activity_context(
     that value itself. `retry` follows the attempts of the activity, on top of
     the count the workflow sends (the calls that ended with `ModelRetry`).
     """
-    deps = request.get("deps")
-    if deps_factory is not None:
-        if inspect.iscoroutinefunction(deps_factory):
-            deps = await deps_factory(deps)
-        else:
-            deps = await asyncio.to_thread(deps_factory, deps)
-            if inspect.isawaitable(deps):
-                deps = await deps
     return RunContext(
-        deps=deps,
+        deps=await activity_deps(request.get("deps"), deps_factory),
         messages=_UnavailableMessages(),
         usage=_UnavailableUsage(),
         tool_name=request.get("tool_name"),
         tool_call_id=request.get("tool_call_id"),
         retry=(request.get("retry") or 0) + max(attempt - 1, 0),
+        run_id=request.get("run_id"),
+    )
+
+
+async def validation_context(request: Dict[str, Any], deps_factory: Optional[Callable[[Any], Any]]) -> RunContext:
+    """The context of the output validators, rebuilt in the activity that runs them.
+
+    Unlike a tool call, it carries the history: an answer is judged once, with
+    the request the model just answered, which was already sent to an activity.
+    """
+    return RunContext(
+        deps=await activity_deps(request.get("deps"), deps_factory),
+        messages=[Message(**message) for message in request.get("messages") or []],
+        usage=_UnavailableUsage(),
         run_id=request.get("run_id"),
     )

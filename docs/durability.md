@@ -171,6 +171,15 @@ class Ledger(AgentWorkflow):
 - **`ModelRetry` raised by a tool** crosses the boundary: the activity completes (it
   is not a failure, and Temporal does not retry it) and the model reads the message
   as the result of the call.
+- **Output validators run in an activity** (`validate_output`), one per final answer,
+  never in workflow code: a real check reads the state of the conversation, often from
+  a store. The activity runs all the validators, and `on_output_invalid` when the answer
+  is refused to the end; the workflow records the verdict, so a replay calls no
+  validator. In the activity `ctx.deps` is what `deps_factory` returns, and
+  `ctx.messages` is available (the history is sent, as it is to a model request);
+  `ctx.usage` is not. With a `response_model`, the validators receive and return the
+  model object. A validator that raises anything but `ModelRetry` fails the activity,
+  which Temporal retries (3 attempts by default) before the run fails.
 - **`prepare_tools` runs in the workflow**, before each model request, and the
   `model_request` activity is sent the names of the tools it kept. Like any workflow
   code it is replayed: it must be deterministic and do no I/O, so it decides from
@@ -344,10 +353,7 @@ workers must use the same codec.
 
 ## Not supported yet
 
-A durable agent cannot run in a workflow with a team, sub-agents or output validators.
-An output validator would run in workflow code, which is replayed and cannot do I/O,
-while a real check reads the state of the conversation from a store: it has to run in
-an activity, and that is not built yet. Nothing is refused
+A durable agent cannot run in a workflow with a team or sub-agents. Nothing is refused
 when the agent is built, since it runs unchanged outside a workflow: `worker_options()`
 raises `GwenflowDurabilityError` when the worker starts, and a run that still reaches
 such an agent fails at once with a non-retryable `UnsupportedAgent` error. The same

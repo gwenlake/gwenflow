@@ -22,8 +22,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the message to the model, which answers again. After `output_retries` corrections the run ends
   with the new `finish_reason` `"output_invalid"`, with the text of `on_output_invalid` if given.
   In `run_stream` and `arun_stream` an agent with validators holds the text of an answer until it
-  passes: no part of a refused answer is emitted. Not supported yet in a Temporal workflow
-  (`worker_options()` refuses such an agent). An agent without validators is unchanged.
+  passes: no part of a refused answer is emitted. In a Temporal workflow the validators run in
+  an activity (`validate_output`), with the `deps` built by `deps_factory`. An agent without
+  validators is unchanged.
 - `ModelRetry` raised by a tool: its message is the result of the tool call, the tool is not run
   again in place, and `ctx.retry` counts the calls sent back since the tool last succeeded. Works
   in a durable run.

@@ -1732,16 +1732,173 @@ def test_model_retry_in_a_tool_of_a_durable_run_is_the_result_of_the_call():
     assert not any(e.HasField("activity_task_failed_event_attributes") for e in history.events)
 
 
-def test_output_validators_are_refused_by_the_worker_for_now():
-    validated = Agent(
-        name="validated",
-        llm=RateChat(model="gpt-5-mini", context_window=128000),
-        tools=[Tool(get_currency_rate)],
-        output_validators=[lambda text: text.upper()],
+# -- output validators: judged in an activity ---------------------------------
+
+with workflow.unsafe.imports_passed_through():
+    from pydantic import BaseModel
+
+
+@dataclass(kw_only=True)
+class AnswerChat(ChatBase):
+    """Answers at once; each correction request it reads gives a new answer."""
+
+    response_format: object = None
+    structured: bool = False
+
+    async def ainvoke(self, input=None, **kw):
+        CALLS["llm"] += 1
+        corrections = len([m for m in input if m.get("role") == "user" and "Corrige" in str(m.get("content"))])
+        text = f'{{"amount": {corrections}}}' if self.structured else f"réponse {corrections}"
+        return ModelResponse(parts=[TextContent(content=text)])
+
+    def invoke(self, *a, **k):
+        raise NotImplementedError
+
+    def stream(self, *a, **k):
+        raise NotImplementedError
+
+    async def astream(self, *a, **k):
+        raise NotImplementedError
+        yield
+
+
+def accept_the_correction(ctx: RunContext[dict], text: str) -> str:
+    SEEN.append({"deps": ctx.deps, "retry": ctx.retry, "roles": [m.role for m in ctx.messages], "text": text})
+    if text == "réponse 0":
+        raise ModelRetry("Corrige la réponse.")
+    client = ctx.deps.client if isinstance(ctx.deps, LedgerSession) else ctx.deps["client"]
+    return f"{text} [validée pour {client}]"
+
+
+def refuse_everything(text: str) -> str:
+    SEEN.append(text)
+    raise ModelRetry("Corrige encore.")
+
+
+async def apologize(ctx: RunContext[dict], last_text: str) -> str:
+    return f"Pas de réponse fiable pour {ctx.deps['client']} (dernière : {last_text})."
+
+
+class Amount(BaseModel):
+    amount: int
+    checked: bool = False
+
+
+def positive_amount(amount: Amount) -> Amount:
+    SEEN.append(amount)
+    if amount.amount < 1:
+        raise ModelRetry("Corrige : le montant doit être positif.")
+    return amount.model_copy(update={"checked": True})
+
+
+def _answer_agent(name, **kwargs):
+    structured = "response_model" in kwargs
+    durability = TemporalDurability(deps_factory=kwargs.pop("deps_factory", None))
+    return Agent(
+        name=name,
+        llm=AnswerChat(model="gpt-5-mini", context_window=128000, structured=structured),
         history=_history(),
-        durability=TemporalDurability(),
+        durability=durability,
+        **kwargs,
     )
-    # Outside a workflow the agent runs; a worker refuses it when it starts.
-    assert asyncio.run(validated.arun("Taux EUR ?")).content == "1 EUR = 1.08 USD"
-    with pytest.raises(GwenflowDurabilityError, match="not supported yet with Temporal: output_validators"):
-        worker_options(agents=[validated])
+
+
+VALIDATED_AGENTS = {
+    "corrected": _answer_agent("validated", output_validators=[accept_the_correction]),
+    "factory": _answer_agent(
+        "validated-factory", output_validators=[accept_the_correction], deps_factory=aload_session
+    ),
+    "refused": _answer_agent(
+        "validated-refused", output_validators=[refuse_everything], output_retries=1, on_output_invalid=apologize
+    ),
+    "structured": _answer_agent("validated-structured", output_validators=[positive_amount], response_model=Amount),
+}
+
+
+@workflow.defn
+class ValidatedWorkflow(AgentWorkflow):
+    __gwenflow_agents__ = list(VALIDATED_AGENTS.values())
+
+    @workflow.run
+    async def run(self, agent: str) -> list:
+        response = await self.run_agent(VALIDATED_AGENTS[agent], "Résultat ?", deps={"client": "ACME"})
+        parsed = response.parsed.model_dump() if isinstance(response.parsed, BaseModel) else None
+        return [response.content, response.finish_reason, parsed, type(response.parsed).__name__]
+
+
+def _run_validated(agent):
+    workflow_id = f"wf-validated-{agent}"
+
+    async def go():
+        async with await _env() as env:
+            opts = _options(ValidatedWorkflow)
+            async with Worker(env.client, task_queue="q", **opts):
+                out = await env.client.execute_workflow(
+                    ValidatedWorkflow.run,
+                    agent,
+                    id=workflow_id,
+                    task_queue="q",
+                    execution_timeout=timedelta(seconds=40),
+                )
+                history = await env.client.get_workflow_handle(workflow_id).fetch_history()
+                calls, seen = dict(CALLS), list(SEEN)
+                await Replayer(workflows=opts["workflows"], workflow_runner=opts["workflow_runner"]).replay_workflow(
+                    history
+                )
+                return out, history, calls, seen
+
+    return asyncio.run(go())
+
+
+def test_output_validators_run_in_an_activity_of_a_durable_run():
+    (content, finish_reason, _, _), history, calls, seen = _run_validated("corrected")
+
+    assert content == "réponse 1 [validée pour ACME]"
+    assert finish_reason == "stop"
+    assert seen == [
+        {"deps": {"client": "ACME"}, "retry": 0, "roles": ["user", "assistant"], "text": "réponse 0"},
+        {
+            "deps": {"client": "ACME"},
+            "retry": 1,
+            "roles": ["user", "assistant", "user", "assistant"],
+            "text": "réponse 1",
+        },
+    ]
+    # Each answer is judged in an activity; the correction is a model request like any other.
+    assert _activity_types(history) == [
+        "gwenflow__validated__model_request",
+        "gwenflow__validated__validate_output",
+        "gwenflow__validated__model_request",
+        "gwenflow__validated__validate_output",
+    ]
+    assert CALLS == calls and SEEN == seen  # the replay called no model and no validator
+
+
+def test_output_validators_of_a_durable_run_read_the_deps_the_factory_built():
+    (content, _, _, _), _, _, seen = _run_validated("factory")
+    assert content == "réponse 1 [validée pour ACME]"
+    assert seen[0]["deps"] == LedgerSession(client="ACME", loaded_by="async factory")
+
+
+def test_an_answer_refused_to_the_end_in_a_durable_run():
+    (content, finish_reason, _, _), history, _, seen = _run_validated("refused")
+
+    assert finish_reason == "output_invalid"
+    assert content == "Pas de réponse fiable pour ACME (dernière : réponse 1)."  # `on_output_invalid`, in the activity
+    assert seen == ["réponse 0", "réponse 1"]
+    assert len(_activity_types(history)) == 4
+
+
+def test_a_structured_answer_crosses_the_validation_activity_as_its_model():
+    (content, finish_reason, parsed, parsed_type), _, _, seen = _run_validated("structured")
+
+    assert finish_reason == "stop"
+    assert seen == [Amount(amount=0), Amount(amount=1)]  # the validator receives the model, not a dict
+    assert (parsed, parsed_type) == ({"amount": 1, "checked": True}, "Amount")
+    assert content == '{"amount":1,"checked":true}'
+
+
+def test_an_agent_with_output_validators_is_accepted_by_the_worker():
+    worker_options(agents=[VALIDATED_AGENTS["corrected"]])
+    names = [a.__temporal_activity_definition.name for a in VALIDATED_AGENTS["corrected"].durability.activities]
+    assert "gwenflow__validated__validate_output" in names

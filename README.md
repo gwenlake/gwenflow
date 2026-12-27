@@ -279,7 +279,7 @@ agent = Agent(llm=llm, output_validators=[cite_figures], output_retries=2)
 - After `output_retries` corrections (default 1), a refused answer ends the run with `finish_reason == "output_invalid"` and no content. `on_output_invalid(ctx, last_text) -> str` supplies the text to return instead. With a `response_model`, an answer that never matches the schema is refused the same way.
 - **Streaming is buffered.** In `run_stream` and `arun_stream`, an agent with validators holds the text of an answer until it passes, then emits it in one event: no part of a refused answer is emitted. Tool events and reasoning still stream live, and an agent without validators streams as before.
 - The conversation history keeps what the caller was given: the rewritten text, or the text of `on_output_invalid`.
-- Not supported yet in a durable run: see [docs/durability.md](docs/durability.md#not-supported-yet).
+- In a durable run (Temporal) the validators run in an activity: see [docs/durability.md](docs/durability.md#run-context-and-deps).
 
 A tool can raise `ModelRetry` too: the message is the result of the tool call, without the wrapper of an error, and the tool is not run again in place. `ctx.retry` then counts the calls sent back since the tool last succeeded in the run.
 

@@ -18,7 +18,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import timedelta
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
-from pydantic import TypeAdapter
+from pydantic import BaseModel, TypeAdapter
 from temporalio import activity, workflow
 from temporalio.common import RetryPolicy
 from temporalio.exceptions import ApplicationError
@@ -32,7 +32,7 @@ from gwenflow.durability.agents import (
     _query_text,
     _RecordedReads,
 )
-from gwenflow.durability.context import activity_context
+from gwenflow.durability.context import activity_context, validation_context
 from gwenflow.durability.errors import GwenflowDurabilityError
 from gwenflow.durability.flows import FLOW_NODE_ACTIVITY, flow_node, node_activity_config
 from gwenflow.exceptions import BackgroundResponseTimeoutError, ModelRetry
@@ -161,6 +161,19 @@ async def _model_response(llm: Any, messages: Any) -> Dict[str, Any]:
     return _RESPONSE.dump_python(response, mode="json")
 
 
+def _dump_output(parsed: Any) -> Any:
+    """A parsed answer as the data converter can carry it."""
+    return parsed.model_dump(mode="json") if isinstance(parsed, BaseModel) else parsed
+
+
+def _restore_output(agent: Any, parsed: Any) -> Any:
+    """A parsed answer back as the agent's `response_model`, on either side of the activity."""
+    model = agent.response_model
+    if parsed is not None and isinstance(model, type) and issubclass(model, BaseModel):
+        return model.model_validate(parsed)
+    return parsed
+
+
 @dataclass
 class TemporalDurability:
     activity_config: workflow.ActivityConfig = field(default_factory=lambda: dict(DEFAULT_ACTIVITY_CONFIG))
@@ -224,12 +237,7 @@ class TemporalDurability:
         if agent is None or isinstance(agent, Flow):
             return
         problems = []
-        options = (
-            ("team", agent.team),
-            ("subagents", agent.subagents),
-            ("output_validators", agent.output_validators),
-        )
-        unsupported = [label for label, present in options if present]
+        unsupported = [label for label, present in (("team", agent.team), ("subagents", agent.subagents)) if present]
         if unsupported:
             problems.append(f"not supported yet with Temporal: {', '.join(unsupported)}")
         server_names = [server.name for server in agent.mcp_servers]
@@ -332,6 +340,26 @@ class TemporalDurability:
                 return {"return_value": result.return_value, "metadata": result.metadata}
             return result
 
+        @activity.defn(name=self._activity_name("validate_output"))
+        async def validate_output(request: Dict[str, Any]) -> Dict[str, Any]:
+            # The whole judgment runs here: the validators, and `on_output_invalid` when
+            # the answer is refused to the end. The workflow only records the verdict.
+            agent = durability._target
+            context = await validation_context(request["context"], durability.deps_factory)
+            parsed = _restore_output(agent, request["parsed"])
+            # In a thread: a synchronous validator may block, an async one gets a loop of its own.
+            verdict = await _alive(
+                asyncio.to_thread(
+                    agent._judge_output, request["content"], parsed, request["valid"], request["retries_used"], context
+                )
+            )
+            return {
+                "content": verdict.content,
+                "parsed": _dump_output(verdict.parsed),
+                "correction": verdict.correction,
+                "refused": verdict.refused,
+            }
+
         @activity.defn(name=self._activity_name("compact_history"))
         async def compact_history(request: Dict[str, Any]) -> Dict[str, Any]:
             # The whole compaction runs here: it is a pure function of the history plus
@@ -387,7 +415,7 @@ class TemporalDurability:
                 "report": _FLUSH_REPORT.dump_python(report, mode="json"),
             }
 
-        activities = [model_request, call_tool, compact_history]
+        activities = [model_request, call_tool, compact_history, validate_output]
         if self._target.reasoning_model is not None:
             activities.append(reasoning_request)
         if self._target.mcp_servers:
@@ -441,6 +469,28 @@ class TemporalDurability:
             history.summary = data["summary"] or ""
             history._summarized_upto = data["summarized_upto"]
         return None
+
+    async def judge_output(
+        self, agent: Any, content: Optional[str], parsed: Any, valid: bool, retries_used: int, context: Any
+    ) -> Dict[str, Any]:
+        """Workflow side: have the output validators judge a final answer in an activity."""
+        verdict = await workflow.execute_activity(
+            self._activity_name("validate_output"),
+            {
+                "content": content,
+                "parsed": _dump_output(parsed),
+                "valid": valid,
+                "retries_used": retries_used,
+                "context": {
+                    "deps": context.deps,
+                    "run_id": context.run_id,
+                    "messages": [m.to_dict() for m in context.messages],
+                },
+            },
+            **self._config(),
+        )
+        verdict["parsed"] = _restore_output(agent, verdict["parsed"])
+        return verdict
 
     def check_deps(self, deps: Any) -> None:
         """Refuse, when the run starts, `deps` that could not be sent to a tool's activity."""
