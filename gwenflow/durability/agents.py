@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Dict, List, Optional, Union
 
 from pydantic import TypeAdapter
 from temporalio import workflow
+from temporalio.exceptions import ApplicationError
 
 from gwenflow.durability.errors import GwenflowDurabilityError
 from gwenflow.llms.base import ChatBase
@@ -79,6 +80,7 @@ class _ActivityTool(BaseTool):
 
     durability: TemporalDurability = None
     server: Optional[str] = None
+    takes_run_context: bool = False
 
     @classmethod
     def wrap(cls, target: BaseTool, durability: TemporalDurability) -> "_ActivityTool":
@@ -90,6 +92,7 @@ class _ActivityTool(BaseTool):
             max_retries=target.max_retries,
             requires_approval=target.requires_approval,
             durability=durability,
+            takes_run_context=target.takes_context,
         )
 
     @classmethod
@@ -114,6 +117,14 @@ class _ActivityTool(BaseTool):
         raise GwenflowDurabilityError(f"Tool {self.name!r} must be awaited (`arun`) inside a workflow.")
 
     async def arun(self, **kwargs: Any) -> Union[str, ToolReturn, None]:
+        if self.takes_run_context:
+            # The tool runs in an activity, in another process than the run and its `deps`.
+            raise ApplicationError(
+                f"Tool {self.name!r} takes a RunContext, which is not supported yet in a durable run: "
+                "the context and its `deps` do not cross the activity boundary.",
+                type="RunContextNotSupported",
+                non_retryable=True,
+            )
         request = {"name": self.name, "arguments": kwargs}
         if self.server is not None:
             request["server"] = self.server

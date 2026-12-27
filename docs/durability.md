@@ -288,6 +288,13 @@ such an agent fails at once with a non-retryable `UnsupportedAgent` error. The s
 applies to `context_window="auto"` and to MCP servers sharing a name. Inside a workflow,
 streaming and the synchronous API (`agent.run()`) raise `GwenflowDurabilityError`.
 
+A tool that takes a `RunContext` cannot be called in a workflow yet. The tool runs in the
+`call_tool` activity, in the worker's process, and the context of the run (its `deps`
+above all) lives in the workflow: nothing carries it across. `agent.arun(..., deps=...)`
+is accepted in a workflow, and the tools without a context work as before, but the first
+call to a context tool fails the run with a non-retryable `RunContextNotSupported` error
+that names the tool, before the tool runs. Outside a workflow, such an agent runs normally.
+
 ## Testing
 
 Workflow tests need a Temporal server: the server keeps the history workflows are

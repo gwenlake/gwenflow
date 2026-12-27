@@ -210,6 +210,29 @@ response = agent.run("How did revenue evolve in 2025?")
 sources = [e.tool_metadata for e in response.events if e.event_type == "tool_completed" and e.tool_metadata]
 ```
 
+### Run context and `deps`
+
+A tool often needs something that belongs to the conversation, not to the model: the user's session, a database connection, the client file being worked on. Pass it to the run as `deps`, and a tool receives it by taking a `RunContext` as its first parameter:
+
+```python
+from gwenflow import Agent, RunContext
+
+
+@agent.tool
+def total_accounts(ctx: RunContext[Session], prefixes: list) -> dict:
+    """Total of the accounts that start with the prefixes."""
+    return ctx.deps.total(prefixes)
+
+
+agent.run("What are the sales of the year?", deps=session)
+```
+
+- The context is found by its annotation (`RunContext` or `RunContext[...]`), on the first parameter only. The model never sees that parameter: it is left out of the tool's schema. A tool without it is unchanged, whatever its parameters are called.
+- `deps` is an argument of `run`, `arun`, `run_stream` and `arun_stream`, and it lasts one run: a run that resumes after an approval is given `deps` again. `Tool(function)` and `BaseTool` subclasses (`_run(self, ctx: RunContext[...], ...)`) take the context the same way, and so do the tools of a harness or of a skill's scripts.
+- `ctx` also holds `messages` (the history when the tool is called), `usage` (the run's usage so far), `tool_name`, `tool_call_id`, `run_id` and `retry`, the attempt number of the call: 0 at first, then 1, 2... when the tool raised and is run again (`max_retries`).
+- A teammate (`team`) or a sub-agent (`subagents`) the run delegates to receives the same `deps` object.
+- In a durable run (Temporal), a tool that takes a context is not supported yet: see [docs/durability.md](docs/durability.md#not-supported-yet).
+
 `response.finish_reason` tells how the run ended: `"stop"`, `"length"` when the final answer was cut by the model's output token limit, `"content_filter"` when the provider's filter stopped it (`content` holds what was produced in both cases; a run whose tool calls are cut twice in a row also ends with `"length"`), `"max_turns"`, `"approval_required"` or `"interrupted"`.
 
 ## Agents with Built-in Tools

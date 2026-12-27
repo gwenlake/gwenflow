@@ -31,6 +31,7 @@ from gwenflow.types.response import (
     ToolDenied,
     ToolResponse,
 )
+from gwenflow.types.run_context import RunContext
 from gwenflow.types.usage import AgentUsage, RequestUsage
 
 __all__ = [
@@ -66,4 +67,5 @@ __all__ = [
     "AgentResponse",
     "RequestUsage",
     "AgentUsage",
+    "RunContext",
 ]

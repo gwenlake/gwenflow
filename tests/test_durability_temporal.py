@@ -1255,3 +1255,77 @@ def test_an_unsupported_agent_fails_the_run_instead_of_hanging():
     with pytest.raises(WorkflowFailureError) as failure:
         asyncio.run(go())
     assert "team" in str(failure.value.cause)
+
+
+# ---------------------------------------------------------------------------
+# RunContext: not carried to activities yet
+# ---------------------------------------------------------------------------
+
+with workflow.unsafe.imports_passed_through():
+    from gwenflow import RunContext
+
+
+def get_scoped_rate(ctx: RunContext[dict], currency: str) -> str:
+    """Exchange rate for a currency, for the client of the run."""
+    CALLS["tool"] += 1
+    return "1.08"
+
+
+scoped = Agent(
+    name="scoped",
+    llm=RateChat(model="gpt-5-mini", context_window=128000),
+    tools=[Tool(get_scoped_rate, name="get_currency_rate")],
+    history=_history(),
+    durability=TemporalDurability(),
+)
+
+
+@workflow.defn
+class ScopedWorkflow(AgentWorkflow):
+    __gwenflow_agents__ = [scoped]
+
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await scoped.arun(prompt, deps={"client": "ACME"})).content
+
+
+def test_a_context_tool_runs_normally_outside_a_workflow():
+    seen = []
+
+    def rate(ctx: RunContext[dict], currency: str) -> str:
+        """Exchange rate for a currency."""
+        seen.append(ctx.deps)
+        return "1.08"
+
+    agent = Agent(
+        name="scoped-local",
+        llm=RateChat(model="gpt-5-mini", context_window=128000),
+        tools=[Tool(rate, name="get_currency_rate")],
+        history=_history(),
+        durability=TemporalDurability(),
+    )
+    response = asyncio.run(agent.arun("Taux EUR ?", deps={"client": "ACME"}))
+    assert response.content == "1 EUR = 1.08 USD"
+    assert seen == [{"client": "ACME"}]
+
+
+def test_a_context_tool_fails_a_durable_run_with_a_clear_error():
+    async def go():
+        async with await _env() as env:
+            async with Worker(env.client, task_queue="q", **_options(ScopedWorkflow)):
+                return await env.client.execute_workflow(
+                    ScopedWorkflow.run,
+                    "Taux EUR ?",
+                    id="wf-scoped",
+                    task_queue="q",
+                    execution_timeout=timedelta(seconds=30),
+                )
+
+    with pytest.raises(WorkflowFailureError) as failure:
+        asyncio.run(go())
+
+    cause = failure.value.cause
+    assert isinstance(cause, ApplicationError)
+    assert cause.type == "RunContextNotSupported"
+    assert "'get_currency_rate' takes a RunContext" in str(cause)
+    assert CALLS["tool"] == 0  # refused in the workflow: the tool never ran

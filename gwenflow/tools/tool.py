@@ -1,16 +1,37 @@
 import asyncio
+import contextvars
 import inspect
+import itertools
 import json
 import re
 from abc import ABC, abstractmethod
 from collections.abc import Callable
-from dataclasses import dataclass, field
-from typing import Any
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
+from typing import Any, Iterator
 
 from pydantic import BaseModel
 from tenacity import RetryError, retry, stop_after_attempt, wait_exponential
 
 from gwenflow.logger import logger
+from gwenflow.types.run_context import RunContext, context_parameter
+
+# The context of the run that is calling a tool, bound by the agent around the call.
+_RUN_CONTEXT: contextvars.ContextVar[RunContext | None] = contextvars.ContextVar("gwenflow_run_context", default=None)
+
+
+@contextmanager
+def bind_run_context(context: RunContext | None) -> Iterator[None]:
+    """Make `context` the one a tool receives while it is called (see `RunContext`)."""
+    token = _RUN_CONTEXT.set(context)
+    try:
+        yield
+    finally:
+        _RUN_CONTEXT.reset(token)
+
+
+def current_run_context() -> RunContext | None:
+    return _RUN_CONTEXT.get()
 
 
 def _require_sync_context(async_method: str) -> None:
@@ -101,6 +122,8 @@ def function_to_json_schema(func, name: str = None, description: str = None) -> 
       1. Explicit ``description`` argument
       2. Docstring summary (first paragraph)
       3. Raw ``func.__doc__``
+    A first parameter annotated ``RunContext`` is given by the agent, not by the
+    model: it is left out of the schema.
     """
     type_map = {
         str: "string",
@@ -118,10 +141,13 @@ def function_to_json_schema(func, name: str = None, description: str = None) -> 
         raise ValueError(f"Failed to get signature for function {func.__name__}: {str(e)}") from e
 
     doc_summary, doc_params = _parse_docstring(func)
+    context_param = context_parameter(func)
 
     parameters = {}
     for param in signature.parameters.values():
         if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+            continue
+        if param.name == context_param:
             continue
         param_type = type_map.get(param.annotation, "string")
 
@@ -140,6 +166,7 @@ def function_to_json_schema(func, name: str = None, description: str = None) -> 
         param.name
         for param in signature.parameters.values()
         if param.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+        and param.name != context_param
         and (param.default is inspect.Parameter.empty or hasattr(param.default, "description"))
     ]
 
@@ -184,8 +211,11 @@ class BaseTool(ABC):
     """The agent runs the tool only after the user approved the call, and runs it once:
     `max_retries` is ignored, since a failure after the side effect (a write that timed
     out) would repeat a change the user approved a single time."""
+    _context_param: str | None = field(default=None, init=False, repr=False)
+    """Name of the parameter that takes the `RunContext`, when the tool asks for one."""
 
     def __post_init__(self):
+        self._context_param = context_parameter(self._run)
         self.function_schema = function_to_json_schema(self._run)
         if self.name is None:
             self.name = self.function_schema["function"]["name"]
@@ -193,6 +223,41 @@ class BaseTool(ABC):
             self.description = self.function_schema["function"]["description"]
         if self.parameters is None:
             self.parameters = self.function_schema["function"]["parameters"]
+
+    @property
+    def takes_context(self) -> bool:
+        """Whether the tool receives the `RunContext` of the run that calls it."""
+        return self._context_param is not None
+
+    def _with_context(self, function: Callable[..., Any]) -> Callable[..., Any]:
+        """`function`, given the run context when the tool takes one.
+
+        The context is rebuilt on each attempt, so that `retry` counts them. A
+        tool called outside an agent gets the context passed by its caller, or
+        an empty one.
+        """
+        name = self._context_param
+        if name is None:
+            return function
+        bound = current_run_context()
+        attempts = itertools.count()
+
+        def arguments(kwargs: dict[str, Any]) -> dict[str, Any]:
+            given = kwargs.get(name)
+            context = bound or (given if isinstance(given, RunContext) else RunContext(tool_name=self.name))
+            return {**kwargs, name: replace(context, retry=next(attempts))}
+
+        if inspect.iscoroutinefunction(function):
+
+            async def acall(**kwargs: Any) -> Any:
+                return await function(**arguments(kwargs))
+
+            return acall
+
+        def call(**kwargs: Any) -> Any:
+            return function(**arguments(kwargs))
+
+        return call
 
     def _cast_response_to_str(self, response) -> str:
         if response is None:
@@ -235,7 +300,7 @@ class BaseTool(ABC):
             reraise=True,
         )
         try:
-            response = _retry(self._run)(**kwargs)
+            response = _retry(self._with_context(self._run))(**kwargs)
         except RetryError as e:
             logger.error(f"Tool {self.name} failed after {attempts} retries: {e}")
             raise
@@ -254,7 +319,7 @@ class BaseTool(ABC):
             reraise=True,
         )
         try:
-            response = await _retry(function)(**kwargs)
+            response = await _retry(self._with_context(function))(**kwargs)
         except RetryError as e:
             logger.error(f"Tool {self.name} failed after {attempts} retries: {e}")
             raise
@@ -288,6 +353,7 @@ class Tool(BaseTool):
 
     def __post_init__(self):
         if self.function is not None:
+            self._context_param = context_parameter(self.function)
             self.function_schema = function_to_json_schema(self.function)
             if self.name is None:
                 self.name = self.function_schema["function"]["name"]

@@ -58,6 +58,7 @@ from gwenflow.telemetry._semconv import (
     SUBAGENT_TOOLS,
 )
 from gwenflow.tools import BaseTool, MCPServer, Tool, ToolReturn
+from gwenflow.tools.tool import bind_run_context
 from gwenflow.types import (
     AgentEventCompleted,
     AgentEventContent,
@@ -76,6 +77,7 @@ from gwenflow.types import (
     Message,
     ModelResponse,
     RequestUsage,
+    RunContext,
     TextContent,
     ToolApprovalRequest,
     ToolCall,
@@ -419,6 +421,9 @@ class Agent:
 
     _subagent_run_id: Optional[str] = field(default=None, init=False, repr=False)
 
+    _run_context: Optional[RunContext] = field(default=None, init=False, repr=False)
+    """What the current run shares with its tools (`deps`, usage, run id), from its start to its end."""
+
     durability: Optional[Any] = None
     """Durable execution backend, e.g. `TemporalDurability()`. None: plain in-process runs.
     Last field on purpose: existing positional arguments keep their meaning."""
@@ -515,7 +520,7 @@ class Agent:
                     task: The full task or question to delegate to the teammate.
                 """
                 worker = member.clone()
-                response = worker.run(task)
+                response = worker.run(task, **self._deps_argument(self._run_deps()))
                 self._record_delegation_usage(worker, response)
                 return self._delegation_result("handoff", member.name or "agent", response)
 
@@ -677,11 +682,13 @@ class Agent:
         call_id: Optional[str],
         elapsed: float,
     ) -> tuple[Optional[AgentResponse], float]:
+        deps = self._deps_argument(self._run_deps())
+
         def execute() -> AgentResponse:
             if not self._stream_subagent_events:
-                return worker.run(prompt, approvals=approvals)
+                return worker.run(prompt, approvals=approvals, **deps)
             response = None
-            for item in worker.run_stream(prompt, approvals=approvals):
+            for item in worker.run_stream(prompt, approvals=approvals, **deps):
                 if isinstance(item, AgentResponse):
                     response = item
                 elif not worker._stop_requested.is_set():
@@ -911,6 +918,26 @@ class Agent:
         drained = self._drain_delegation_usage()
         agent_response.usage.add(drained)
         agent_response.delegation_usage.add(drained)
+
+    def _open_run_context(self, agent_response: AgentResponse) -> None:
+        """Complete the context the entry point opened with the run's `deps`."""
+        self._run_context = RunContext(deps=self._run_deps(), usage=agent_response.usage, run_id=agent_response.run_id)
+
+    @staticmethod
+    def _deps_argument(deps: Any) -> Dict[str, Any]:
+        """`deps` as a keyword argument of another agent's run, left out when the run has none."""
+        return {} if deps is None else {"deps": deps}
+
+    def _run_deps(self) -> Any:
+        """The `deps` of the current run, which a teammate or a sub-agent it starts receives too."""
+        return self._run_context.deps if self._run_context is not None else None
+
+    def _tool_context(self, tool_call: ToolCall) -> RunContext:
+        """The context of one tool call: the run's, with the history as it is now."""
+        context = self._run_context or RunContext()
+        return replace(
+            context, messages=list(self.history.messages), tool_name=tool_call.name, tool_call_id=tool_call.id
+        )
 
     def _finish_run(self, agent_response: AgentResponse, finish_reason: str) -> None:
         agent_response.finish_reason = finish_reason
@@ -1601,7 +1628,9 @@ class Agent:
         with self._tool_execution(tool_call) as response:
             tool = self._resolve_tool_call(tool_call, response, tools)
             if tool is not None:
-                self._set_tool_result(response, tool, tool.run(**response.tool_args))
+                with bind_run_context(self._tool_context(tool_call) if tool.takes_context else None):
+                    result = tool.run(**response.tool_args)
+                self._set_tool_result(response, tool, result)
         return response.to_message() if response.content is not None else None
 
     @tracer.tool(name="Tool Call")
@@ -1611,7 +1640,9 @@ class Agent:
         with self._tool_execution(tool_call) as response:
             tool = self._resolve_tool_call(tool_call, response, tools)
             if tool is not None:
-                self._set_tool_result(response, tool, await tool.arun(**response.tool_args))
+                with bind_run_context(self._tool_context(tool_call) if tool.takes_context else None):
+                    result = await tool.arun(**response.tool_args)
+                self._set_tool_result(response, tool, result)
         return response.to_message() if response.content is not None else None
 
     def execute_tool_calls(self, tool_calls: List[ToolCall]) -> List[Message]:
@@ -1995,6 +2026,7 @@ class Agent:
         input: Union[str, List[Message], List[Dict[str, str]], None] = None,
         context: Optional[Union[str, Dict[str, str]]] = None,
         approvals: Optional[ToolApprovals] = None,
+        deps: Any = None,
     ) -> AgentResponse:
         if in_workflow():
             raise RuntimeError(
@@ -2003,8 +2035,12 @@ class Agent:
         messages, task = self._run_input(input)
         tools = self.get_all_tools() if self.mcp_servers else None
         scope = self._run_tool_scope(tools)
-        with scope():
-            return self._run(messages, task, context, approvals)
+        self._run_context = RunContext(deps=deps)
+        try:
+            with scope():
+                return self._run(messages, task, context, approvals)
+        finally:
+            self._run_context = None
 
     def _run(
         self,
@@ -2024,6 +2060,7 @@ class Agent:
 
         # history
         self._prepare_history(task=task, context=context)
+        self._open_run_context(agent_response)
         self._open_subagent_events(agent_response, stream=False)
         if messages:
             self._pin_task(messages)
@@ -2176,6 +2213,7 @@ class Agent:
         input: Union[str, List[Message], List[Dict[str, str]], None] = None,
         context: Optional[Union[str, Dict[str, str]]] = None,
         approvals: Optional[ToolApprovals] = None,
+        deps: Any = None,
     ) -> AgentResponse:
         if in_workflow():
             if self.durability is None:
@@ -2185,10 +2223,13 @@ class Agent:
                 )
             if not getattr(self, "_workflow_copy", False):
                 # Each workflow run gets its own copy (own history), rebuilt identically on replay.
-                return await self.durability.workflow_agent(self).arun(input, context=context, approvals=approvals)
+                return await self.durability.workflow_agent(self).arun(
+                    input, context=context, approvals=approvals, **self._deps_argument(deps)
+                )
             await self.durability.before_run(self, input)
         messages, task = self._run_input(input)
         sessions = await self._open_mcp_sessions() if self.mcp_servers else []
+        self._run_context = RunContext(deps=deps)
         try:
             with self._mcp_sessions_bound(sessions):
                 tools = await self.aget_all_tools() if self.mcp_servers else None
@@ -2196,6 +2237,7 @@ class Agent:
             with scope():
                 return await self._arun(messages, task, context, approvals)
         finally:
+            self._run_context = None
             await self._close_mcp_sessions(sessions)
 
     async def _arun(
@@ -2214,6 +2256,7 @@ class Agent:
         )
 
         self._prepare_history(task=task, context=context)
+        self._open_run_context(agent_response)
         self._open_subagent_events(agent_response, stream=False)
         if messages:
             self._pin_task(messages)
@@ -2363,6 +2406,7 @@ class Agent:
         input: Union[str, List[Message], List[Dict[str, str]], None] = None,
         context: Optional[Union[str, Dict[str, str]]] = None,
         approvals: Optional[ToolApprovals] = None,
+        deps: Any = None,
     ) -> Iterator[AgentResponse]:
         if in_workflow():
             raise RuntimeError(
@@ -2373,6 +2417,7 @@ class Agent:
         tools = self.get_all_tools() if self.mcp_servers else None
         scope = self._run_tool_scope(tools)
         events = self._run_stream(agent_response, messages, task, context, approvals)
+        self._run_context = RunContext(deps=deps)
         try:
             # The catalog is bound only while the stream advances, never across a yield.
             while True:
@@ -2386,6 +2431,7 @@ class Agent:
             raise
         finally:
             events.close()
+            self._run_context = None
 
     def _run_stream(
         self,
@@ -2403,6 +2449,7 @@ class Agent:
         yield event
 
         self._prepare_history(task=task, context=context)
+        self._open_run_context(agent_response)
         self._open_subagent_events(agent_response, stream=True)
         if messages:
             self._pin_task(messages)
@@ -2566,6 +2613,7 @@ class Agent:
         input: Union[str, List[Message], List[Dict[str, str]], None] = None,
         context: Optional[Union[str, Dict[str, str]]] = None,
         approvals: Optional[ToolApprovals] = None,
+        deps: Any = None,
     ) -> AsyncIterator[AgentResponse]:
         if in_workflow():
             raise RuntimeError(
@@ -2575,6 +2623,7 @@ class Agent:
         messages, task = self._run_input(input)
         sessions = await self._open_mcp_sessions() if self.mcp_servers else []
         events = None
+        self._run_context = RunContext(deps=deps)
         try:
             # The sessions live in tasks of their own: closing them here is safe even
             # when a dropped stream is finalized by another task than its consumer's.
@@ -2594,6 +2643,7 @@ class Agent:
         finally:
             if events is not None:
                 await events.aclose()
+            self._run_context = None
             await self._close_mcp_sessions(sessions)
 
     async def _arun_stream(
@@ -2612,6 +2662,7 @@ class Agent:
         yield event
 
         self._prepare_history(task=task, context=context)
+        self._open_run_context(agent_response)
         self._open_subagent_events(agent_response, stream=True)
         if messages:
             self._pin_task(messages)
