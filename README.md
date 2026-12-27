@@ -278,7 +278,19 @@ agent = Agent(llm=llm, output_validators=[cite_figures], output_retries=2)
 - `ModelRetry(message)` refuses the answer: the model reads the message and answers again, and may call tools while it corrects. `ctx.retry` is the number of corrections already asked for. A correction is a turn like any other: it counts in `usage` and against `max_turns`.
 - After `output_retries` corrections (default 1), a refused answer ends the run with `finish_reason == "output_invalid"` and no content. `on_output_invalid(ctx, last_text) -> str` supplies the text to return instead. With a `response_model`, an answer that never matches the schema is refused the same way.
 - **Streaming is buffered.** In `run_stream` and `arun_stream`, an agent with validators holds the text of an answer until it passes, then emits it in one event: no part of a refused answer is emitted. Tool events and reasoning still stream live, and an agent without validators streams as before.
-- The conversation history keeps what the caller was given: the rewritten text, or the text of `on_output_invalid`.
+- **What the history keeps: `output_history`.** The caller always receives the validators' result. The setting chooses which text of an accepted answer stays in the conversation history, which is what the model reads on the next turns:
+
+  | `output_history` | The history keeps | Choose it when the validator |
+  |---|---|---|
+  | `"returned"` (default) | what the caller was given | redacts or corrects the answer: the model must not see again what was removed |
+  | `"model"` | what the model wrote | renders the answer for the user (placeholders replaced by values, a footer added): the model must keep reading, and so keep writing, its own form |
+
+  ```python
+  # The model writes "Revenue is [v1]"; the user reads "Revenue is 700 000,00 €".
+  agent = Agent(llm=llm, output_validators=[render], output_history="model")
+  ```
+
+  With `"returned"` there, the model would read the amount typed out in its previous answer, imitate it, and spend a correction on each follow-up. Three things to know with `"model"`: with a `response_model` the history keeps the model's structured text while `response.parsed` holds the validators' result; the last message of `response.messages` is the message of the history, so it differs from `response.content`; and the setting only concerns accepted answers. When an answer is refused to the end, the history keeps the text of `on_output_invalid` in both modes, so it never shows a refused answer as the one that was given.
 - In a durable run (Temporal) the validators run in an activity: see [docs/durability.md](docs/durability.md#run-context-and-deps).
 
 A tool can raise `ModelRetry` too: the message is the result of the tool call, without the wrapper of an error, and the tool is not run again in place. `ctx.retry` then counts the calls sent back since the tool last succeeded in the run.
@@ -595,6 +607,7 @@ prepare_tools: gating.prepare      # functions/gating.py: the tools offered on e
 output_validators:                 # functions/figures.py: checks on the final answer, in order
   - figures.cite_figures
 output_retries: 2                  # corrections the validators may ask for (default 1)
+output_history: model              # the history keeps the model's text, not the rewritten one (default: returned)
 on_output_invalid: figures.fallback   # the text returned when the answer is refused to the end
 metadata: {}                       # free keys for your application
 ```
@@ -612,7 +625,7 @@ agent = harness.build_agent(variables={"user_id": "u42"})   # one agent per run
 
 `{{ name }}` in the prompt is replaced by `variables` (`date` and `datetime` are always defined); with `templating: jinja` in `harness.yaml` (extra `gwenflow[harness]`), the prompt parts and the subagents' instructions are Jinja templates, which also see `skills`, the names of the skills the agent is built with (`{% if 'quote' in skills %}`). `build_agent(only_skills=[...])` keeps the harness skills of these names, for the features of a user or a tenant; `- Skills: {script_tools: false}` leaves the tools of the skills' `scripts/` to the application, which passes them to `build_agent(tools=...)`. The model runs on a copy of the `llm` given in code (key, base URL, headers), else on `ChatGwenlake`. What the code passes wins over the files; `tools`, `skills`, `team` and `mcp_servers` are added to the harness ones. `knowledge` holds fixed facts written by the authors; `long_term_memory` is what the agent writes itself (call `await agent.memory.aload()` before a run and `aflush()` after). Unknown keys and unknown capabilities are refused.
 
-The controls of a run ([`prepare_tools`](#choosing-the-tools-of-each-turn), [output validators](#checking-the-final-answer)) are plain functions in `functions/*.py`, written as for an `Agent` built in code. A definition names one `file.function` (`function` alone when one file only defines it); a name that matches no function is refused when the harness is loaded. The frontmatter of a subagent's `AGENT.md` takes the same four keys. `build_agent(output_validators=[...])` adds validators after those of the harness; `prepare_tools`, `output_retries` and `on_output_invalid` passed in code replace the harness ones. An agent file has no `functions/` folder: pass the functions to `build_agent`. The functions read the state of the run in `ctx.deps`, so pass `deps` to the run:
+The controls of a run ([`prepare_tools`](#choosing-the-tools-of-each-turn), [output validators](#checking-the-final-answer)) are plain functions in `functions/*.py`, written as for an `Agent` built in code. A definition names one `file.function` (`function` alone when one file only defines it); a name that matches no function is refused when the harness is loaded. The frontmatter of a subagent's `AGENT.md` takes the same keys. `build_agent(output_validators=[...])` adds validators after those of the harness; `prepare_tools`, `output_retries`, `output_history` and `on_output_invalid` passed in code replace the harness ones. An agent file has no `functions/` folder: pass the functions to `build_agent`. The functions read the state of the run in `ctx.deps`, so pass `deps` to the run:
 
 ```python
 # functions/gating.py

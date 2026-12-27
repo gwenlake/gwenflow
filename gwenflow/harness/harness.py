@@ -514,6 +514,8 @@ def _controls(config: Any, functions: Dict[str, Callable], where: str, *, in_dir
         ]
     if config.output_retries is not None:
         params["output_retries"] = config.output_retries
+    if config.output_history is not None:
+        params["output_history"] = config.output_history
     if config.on_output_invalid:
         params["on_output_invalid"] = _function(functions, config.on_output_invalid, f"{where}: on_output_invalid")
     return params

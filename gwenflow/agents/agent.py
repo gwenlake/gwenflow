@@ -183,6 +183,8 @@ class FinalResultTool(BaseTool):
 MAX_VALIDATION_RETRIES = 3
 
 FINISH_OUTPUT_INVALID = "output_invalid"
+OUTPUT_HISTORY_RETURNED = "returned"
+OUTPUT_HISTORY_MODEL = "model"
 """`finish_reason` of a run whose final answer the output validators refused to the end."""
 """How many times an invalid structured (`response_model`) answer is sent
 back to the model for correction before giving up (parsed=None, raw
@@ -472,6 +474,14 @@ class Agent:
     """`on_output_invalid(ctx, last_text) -> str`: the text returned to the user when the
     answer is refused to the end. Without it the response has no content."""
 
+    output_history: Literal["returned", "model"] = field(default=OUTPUT_HISTORY_RETURNED, kw_only=True)
+    """Which text of an answer the output validators accepted the conversation history keeps.
+    `"returned"`: what the caller is given, as rewritten by the validators (a redaction, a fix).
+    `"model"`: what the model wrote, when the validators render it for the user (placeholders
+    replaced by values) and the model must keep reading its own form on the next turns. The
+    caller receives the validators' result either way. The text of `on_output_invalid` is
+    always kept, so the history never shows a refused answer as the one that was given."""
+
     _tool_retries: Dict[str, int] = field(default_factory=dict, init=False, repr=False)
     """Per tool name, the calls that ended with `ModelRetry` since the tool last succeeded in this run."""
 
@@ -485,6 +495,11 @@ class Agent:
     def __post_init__(self) -> None:
         if self.id is None:
             self.id = new_id()
+        if self.output_history not in (OUTPUT_HISTORY_RETURNED, OUTPUT_HISTORY_MODEL):
+            raise ValueError(
+                f"`output_history` is {self.output_history!r}: it is "
+                f"{OUTPUT_HISTORY_RETURNED!r} (the default) or {OUTPUT_HISTORY_MODEL!r}."
+            )
         if self.commands is not None:
             warnings.warn(
                 "Agent(commands=...) is deprecated and ignored: slash commands were removed in gwenflow 1.6.0.",
@@ -1115,6 +1130,17 @@ class Agent:
         if func is None:
             return register
         return register(func)
+
+    def _record_answer(self, message: Message, answer: str, refused: bool) -> None:
+        """Put in the history the text of a final answer the output validators judged.
+
+        `message` is the assistant message of the turn, already in the history
+        with the text the model wrote. An accepted answer replaces it unless
+        `output_history` is `"model"`; the text given for a refused answer
+        always does.
+        """
+        if refused or self.output_history == OUTPUT_HISTORY_RETURNED:
+            message.content = answer
 
     def output_validator(self, func: Callable[..., Any]) -> Callable[..., Any]:
         """Decorator that registers a check on the final answer (see `output_validators`)."""
@@ -2464,7 +2490,7 @@ class Agent:
                         continue
                     answer, parsed_data, refused = verdict.content, verdict.parsed, verdict.refused
                     if answer is not None:
-                        _message.content = answer  # the history keeps what the user is given
+                        self._record_answer(_message, answer, refused)
                         self._content_event(agent_response, answer)
                 agent_response.content = answer
                 agent_response.parsed = parsed_data
@@ -2677,7 +2703,7 @@ class Agent:
                         continue
                     answer, parsed_data, refused = verdict.content, verdict.parsed, verdict.refused
                     if answer is not None:
-                        _message.content = answer  # the history keeps what the user is given
+                        self._record_answer(_message, answer, refused)
                         self._content_event(agent_response, answer)
                 agent_response.content = answer
                 agent_response.parsed = parsed_data
@@ -2912,7 +2938,7 @@ class Agent:
                     if self.response_model is not None:
                         agent_response.parsed = verdict.parsed
                     if full_content is not None:
-                        _message.content = full_content  # the history keeps what the user is given
+                        self._record_answer(_message, full_content, refused)
                         yield self._content_event(agent_response, full_content)
                 agent_response.content = full_content
                 agent_response.messages.append(_message)
@@ -3150,7 +3176,7 @@ class Agent:
                     if self.response_model is not None:
                         agent_response.parsed = verdict.parsed
                     if full_content is not None:
-                        _message.content = full_content  # the history keeps what the user is given
+                        self._record_answer(_message, full_content, refused)
                         yield self._content_event(agent_response, full_content)
                 agent_response.content = full_content
                 agent_response.messages.append(_message)

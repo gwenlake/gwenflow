@@ -5,7 +5,7 @@ frontmatter) and the frontmatter of ``subagents/<name>/AGENT.md``. Shared with P
 ``model``, ``name``, ``description``, ``instructions``, ``model_settings``, ``capabilities``,
 ``output_schema``, ``metadata``. Added by gwenflow: ``version``, ``templating``, ``max_turns``,
 ``guardrails``, ``knowledge``, ``tool_guidance``, ``long_term_memory``, and the controls of a run:
-``prepare_tools``, ``output_validators``, ``output_retries``, ``on_output_invalid``. Unknown keys
+``prepare_tools``, ``output_validators``, ``output_retries``, ``on_output_invalid``, ``output_history``. Unknown keys
 are refused.
 """
 
@@ -114,6 +114,9 @@ class _Settings(_Strict):
     """gwenflow: how many corrections the output validators may ask the model for."""
     on_output_invalid: Optional[str] = None
     """gwenflow: the function that supplies the text returned when the answer is refused to the end."""
+    output_history: Optional[Literal["returned", "model"]] = None
+    """gwenflow: the text of an accepted answer the history keeps: ``returned`` (the default), what the
+    validators made of it; ``model``, what the model wrote."""
 
     @field_validator("output_validators", mode="before")
     @classmethod

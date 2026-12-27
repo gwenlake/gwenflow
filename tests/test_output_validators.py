@@ -518,3 +518,111 @@ def test_a_failing_tool_is_still_retried_in_place(no_wait):
     response = agent.run("go")
     assert ran == ["70", "70", "70"]
     assert next(m for m in response.messages if m.role == "tool").content.startswith("Error executing tool 'total'")
+
+
+# ---------------------------------------------------------------------------
+# output_history: which text of an accepted answer the history keeps
+# ---------------------------------------------------------------------------
+
+MODES = ["returned", "model"]
+FOLLOW_UP = "Et hors taxes, c'est toujours {F1}."
+
+
+def _content(message):
+    return message["content"] if isinstance(message, dict) else message.content
+
+
+def _role(message):
+    return message["role"] if isinstance(message, dict) else message.role
+
+
+def _assistant_texts(messages):
+    return [_content(m) for m in messages if _role(m) == "assistant"]
+
+
+def test_the_history_keeps_what_the_caller_was_given_by_default():
+    assert _agent([]).output_history == "returned"
+
+
+@pytest.mark.parametrize("path", PATHS)
+@pytest.mark.parametrize("mode", MODES)
+def test_the_next_turn_reads_the_text_the_mode_keeps(path, mode):
+    """A validator that renders placeholders: with "model", the model keeps reading its own form."""
+    session = Session()
+    agent = _agent([_turn(GOOD), _turn(FOLLOW_UP)], output_validators=[cite_figures], output_history=mode)
+
+    first = _run(agent, path, deps=session)
+    second = _run(agent, path, task="Et hors taxes ?", deps=session)
+
+    kept = GOOD if mode == "model" else FINAL
+    # The caller receives the validators' result in both modes.
+    assert first.content == FINAL and _said(first) == FINAL
+    assert second.content == "Et hors taxes, c'est toujours 1 250 € [F1]."
+    # What the model reads of its first answer when it writes the second.
+    assert _assistant_texts(agent.requests[1]) == [kept]
+    # `response.messages` holds the message of the history: it differs from `response.content` with "model".
+    assert first.messages[-1].content == kept
+    assert len(agent.requests) == 2  # no correction was needed in either mode
+
+
+@pytest.mark.parametrize("path", ["run_stream", "arun_stream"])
+def test_a_stream_emits_the_rewritten_text_once_whatever_the_history_keeps(path):
+    agent = _agent([_turn(GOOD)], output_validators=[cite_figures], output_history="model")
+    response = _run(agent, path, deps=Session())
+    assert _texts(response.emitted) == [FINAL]  # nothing of the model's raw text
+    assert agent.history.messages[-1].content == GOOD
+
+
+@pytest.mark.parametrize("path", PATHS)
+@pytest.mark.parametrize("fallback", [None, lambda ctx, last: "Je ne peux pas répondre."], ids=["bare", "fallback"])
+def test_a_refused_answer_leaves_the_same_history_in_both_modes(path, fallback):
+    histories, contents = [], []
+    for mode in MODES:
+        agent = _agent(
+            [_turn(BAD), _turn(BAD)],
+            output_validators=[cite_figures],
+            on_output_invalid=fallback,
+            output_history=mode,
+        )
+        response = _run(agent, path, deps=Session())
+        assert response.finish_reason == "output_invalid"
+        histories.append([(m.role, m.content) for m in agent.history.messages])
+        contents.append(response.content)
+
+    assert histories[0] == histories[1] and contents[0] == contents[1]
+    if fallback is not None:  # the history shows the text that was given, never the refused answer as the last word
+        assert histories[0][-1] == ("assistant", "Je ne peux pas répondre.")
+
+
+@pytest.mark.parametrize("path", PATHS)
+@pytest.mark.parametrize("mode", MODES)
+def test_with_a_response_model_the_history_keeps_the_structured_text_of_the_mode(path, mode):
+    agent = _agent(
+        [_turn('{"amount": 1250}')], response_model=Result, output_validators=[check_result], output_history=mode
+    )
+
+    response = _run(agent, path, deps=Session())
+
+    assert response.parsed == Result(amount=1250, source="ledger")  # the validators' result, in both modes
+    assert response.content == '{"amount":1250,"source":"ledger"}'
+    kept = '{"amount": 1250}' if mode == "model" else '{"amount":1250,"source":"ledger"}'
+    assert agent.history.messages[-1].content == kept
+
+
+@pytest.mark.parametrize("path", PATHS)
+def test_after_a_correction_the_history_keeps_the_accepted_answer_as_the_model_wrote_it(path):
+    agent = _agent([_turn(BAD), _turn(GOOD)], output_validators=[cite_figures], output_history="model")
+    response = _run(agent, path, deps=Session())
+    assert response.content == FINAL
+    assert _assistant_texts(agent.history.messages) == [BAD, GOOD]
+
+
+def test_without_validators_the_setting_changes_nothing():
+    for mode in MODES:
+        agent = _agent([_turn("ok")], output_history=mode)
+        assert agent.run("go").content == "ok" and agent.history.messages[-1].content == "ok"
+
+
+def test_an_unknown_output_history_is_refused_when_the_agent_is_built():
+    with pytest.raises(ValueError, match=r"`output_history` is 'raw': it is 'returned' \(the default\) or 'model'"):
+        _agent([], output_history="raw")

@@ -382,3 +382,42 @@ def test_a_wrong_subagent_definition_names_its_file(root):
     _write(root, "subagents/reviewer/AGENT.md", REVIEWER.replace("gating.prepare", "gating.nope"))
     with pytest.raises(HarnessError, match=r"subagents/reviewer/AGENT.md: prepare_tools: no function 'gating.nope'"):
         Harness.load(root)
+
+
+# ---------------------------------------------------------------------------
+# output_history
+# ---------------------------------------------------------------------------
+
+
+def test_the_definition_sets_what_the_history_keeps(root):
+    assert Harness.load(root).build_agent().output_history == "returned"  # not set: the default of `Agent`
+
+    _write(root, "harness.yaml", CONTROLS + "output_history: model\n")
+    harness = Harness.load(root)
+    assert harness.build_agent().output_history == "model"
+    assert harness.build_agent(output_history="returned").output_history == "returned"  # the code wins
+
+    _write(root, "harness.yaml", "model: gpt-5-mini\noutput_history: raw\n")
+    with pytest.raises(HarnessError, match="output_history"):
+        Harness.load(root)
+
+    assert "output_history" in harness_json_schema()["properties"]
+
+
+def test_a_subagent_sets_what_its_history_keeps(root):
+    _write(root, "harness.yaml", "name: lead\nmodel: gpt-5-mini\n")
+    _write(root, "subagents/reviewer/AGENT.md", REVIEWER.replace("output_retries: 0", "output_history: model"))
+    lead = Harness.load(root).build_agent()
+    assert lead.team[0].output_history == "model" and lead.output_history == "returned"
+
+
+@pytest.mark.parametrize("path", PATHS)
+def test_a_harness_agent_keeps_the_models_text_in_its_history(root, path):
+    _write(root, "harness.yaml", CONTROLS + "output_history: model\n")
+    agent = Harness.load(root).build_agent()
+    _script(agent, [_turn("Result: {F1}.")])
+
+    response = _run(agent, path, deps=_deps())
+
+    assert response.content == "Result: 1 250 €. -- checked"
+    assert agent.history.messages[-1].content == "Result: {F1}."

@@ -178,7 +178,8 @@ class Ledger(AgentWorkflow):
   validator. In the activity `ctx.deps` is what `deps_factory` returns, and
   `ctx.messages` is available (the history is sent, as it is to a model request);
   `ctx.usage` is not. With a `response_model`, the validators receive and return the
-  model object. A validator that raises anything but `ModelRetry` fails the activity,
+  model object. `output_history` applies as in any run: the workflow writes the
+  history. A validator that raises anything but `ModelRetry` fails the activity,
   which Temporal retries (3 attempts by default) before the run fails.
 - **`prepare_tools` runs in the workflow**, before each model request, and the
   `model_request` activity is sent the names of the tools it kept. Like any workflow

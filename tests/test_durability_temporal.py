@@ -1902,3 +1902,49 @@ def test_an_agent_with_output_validators_is_accepted_by_the_worker():
     worker_options(agents=[VALIDATED_AGENTS["corrected"]])
     names = [a.__temporal_activity_definition.name for a in VALIDATED_AGENTS["corrected"].durability.activities]
     assert "gwenflow__validated__validate_output" in names
+
+
+# -- output_history in a durable run -------------------------------------------
+
+KEPT_AGENTS = {
+    mode: _answer_agent(f"validated-keeps-{mode}", output_validators=[accept_the_correction], output_history=mode)
+    for mode in ("returned", "model")
+}
+
+
+@workflow.defn
+class KeptHistoryWorkflow(AgentWorkflow):
+    __gwenflow_agents__ = list(KEPT_AGENTS.values())
+
+    @workflow.run
+    async def run(self, mode: str) -> list:
+        response = await self.run_agent(KEPT_AGENTS[mode], "Résultat ?", deps={"client": "ACME"})
+        return [response.content, [m.content for m in response.messages if m.role == "assistant"]]
+
+
+@pytest.mark.parametrize("mode", ["returned", "model"])
+def test_what_the_history_keeps_in_a_durable_run(mode):
+    workflow_id = f"wf-kept-{mode}"
+
+    async def go():
+        async with await _env() as env:
+            opts = _options(KeptHistoryWorkflow)
+            async with Worker(env.client, task_queue="q", **opts):
+                out = await env.client.execute_workflow(
+                    KeptHistoryWorkflow.run,
+                    mode,
+                    id=workflow_id,
+                    task_queue="q",
+                    execution_timeout=timedelta(seconds=40),
+                )
+                history = await env.client.get_workflow_handle(workflow_id).fetch_history()
+                await Replayer(workflows=opts["workflows"], workflow_runner=opts["workflow_runner"]).replay_workflow(
+                    history
+                )
+                return out
+
+    content, assistant_texts = asyncio.run(go())
+
+    assert content == "réponse 1 [validée pour ACME]"  # the caller receives the validators' result in both modes
+    # The accepted answer in the history: as rewritten in the activity, or as the model wrote it.
+    assert assistant_texts == [content if mode == "returned" else "réponse 1"]

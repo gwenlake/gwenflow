@@ -41,6 +41,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   passes: no part of a refused answer is emitted. In a Temporal workflow the validators run in
   an activity (`validate_output`), with the `deps` built by `deps_factory`. An agent without
   validators is unchanged.
+- `Agent(output_history="returned" | "model")`: which text of an answer the output validators
+  accepted the conversation history keeps. `"returned"` (the default) keeps what the caller was
+  given; `"model"` keeps what the model wrote, for validators that render the answer (placeholders
+  replaced by values) and whose model must keep reading its own form. The caller receives the
+  validators' result either way, and a refused answer is recorded the same way in both modes. Also
+  `output_history` in `harness.yaml` and in a subagent's `AGENT.md`.
 - `ModelRetry` raised by a tool: its message is the result of the tool call, the tool is not run
   again in place, and `ctx.retry` counts the calls sent back since the tool last succeeded. Works
   in a durable run.
