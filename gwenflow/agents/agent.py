@@ -327,6 +327,13 @@ class Agent:
     empty list offers none). Sync or async. A call to a tool that was not offered is
     answered as a call to a tool that does not exist."""
 
+    dynamic_instructions: Optional[Callable[[RunContext], Any]] = field(default=None, kw_only=True)
+    """Instructions that follow the state of the run: `dynamic_instructions(ctx) -> str | None`.
+
+    Called before every model request with the run's `RunContext`; the text it returns is
+    added to the end of the system prompt for that request only (None or an empty text adds
+    nothing). The rest of the prompt is unchanged. Sync or async."""
+
     mcp_servers: List[MCPServer] = field(default_factory=list)
     """A list of MCP servers that the agent can use."""
 
@@ -334,6 +341,12 @@ class Agent:
     """The default `strict_schema` of the tools this agent wraps itself, with `@agent.tool`.
     A tool built elsewhere (`Tool(function)`, a `BaseTool`, the tools of a skill or of a
     harness) carries its own setting."""
+
+    validate_tool_arguments: bool = field(default=False, kw_only=True)
+    """Default of `validate_arguments` for the tools registered with `@agent.tool`: the
+    arguments the model sends are validated against the annotations, and the model is told
+    what is wrong instead of the tool running on them. The tools the agent is given keep
+    their own setting."""
 
     tool_choice: Literal["auto", "required", "none"] | str | None = None
     """The tool choice to use when calling the model."""
@@ -484,6 +497,9 @@ class Agent:
 
     _tool_retries: Dict[str, int] = field(default_factory=dict, init=False, repr=False)
     """Per tool name, the calls that ended with `ModelRetry` since the tool last succeeded in this run."""
+
+    _turn_instructions: Optional[str] = field(default=None, init=False, repr=False)
+    """What `dynamic_instructions` returned for the current turn."""
 
     _offered_tools: Optional[set] = field(default=None, init=False, repr=False)
     """Names of the tools `prepare_tools` offered on the current turn; None when every tool is on offer."""
@@ -997,6 +1013,7 @@ class Agent:
     def _open_run_context(self, agent_response: AgentResponse) -> None:
         """Complete the context the entry point opened with the run's `deps`."""
         self._offered_tools = None  # the calls a run resumes were offered by the run that paused
+        self._turn_instructions = None
         self._tool_retries = {}
         self._run_context = RunContext(deps=self._run_deps(), usage=agent_response.usage, run_id=agent_response.run_id)
 
@@ -1078,6 +1095,40 @@ class Agent:
             offered = await offered
         self._turn_tools(offered, catalog)
 
+    def _set_turn_instructions(self, text: Any) -> None:
+        if text is not None and not isinstance(text, str):
+            raise TypeError(f"`dynamic_instructions` must return a text or None, got {type(text).__name__}.")
+        self._turn_instructions = (text or "").strip() or None
+
+    def _prepare_instructions(self) -> None:
+        """Ask `dynamic_instructions` for the instructions of this turn. Nothing changes without it."""
+        if self.dynamic_instructions is None:
+            return
+        text = self.dynamic_instructions(self._turn_context())
+        if inspect.isawaitable(text):
+            if _in_event_loop():
+                if inspect.iscoroutine(text):
+                    text.close()
+                raise RuntimeError(
+                    "An event loop is running: an agent with an async `dynamic_instructions` runs with "
+                    "`await agent.arun(...)` or `agent.arun_stream(...)`."
+                )
+
+            async def resolve(awaitable: Any = text) -> Any:
+                return await awaitable
+
+            text = asyncio.run(resolve())
+        self._set_turn_instructions(text)
+
+    async def _aprepare_instructions(self) -> None:
+        """Async twin of `_prepare_instructions`."""
+        if self.dynamic_instructions is None:
+            return
+        text = self.dynamic_instructions(self._turn_context())
+        if inspect.isawaitable(text):
+            text = await text
+        self._set_turn_instructions(text)
+
     def _hidden(self, tool_name: str) -> bool:
         """Whether `prepare_tools` left this tool out of the current turn."""
         return self._offered_tools is not None and tool_name not in self._offered_tools
@@ -1112,17 +1163,26 @@ class Agent:
         return drained
 
     def tool(
-        self, func: Optional[Callable] = None, *, requires_approval: bool = False, strict_schema: Optional[bool] = None
+        self,
+        func: Optional[Callable] = None,
+        *,
+        requires_approval: bool = False,
+        strict_schema: Optional[bool] = None,
+        validate_arguments: Optional[bool] = None,
     ) -> Callable:
         """Decorator that registers a function as a tool on this agent instance.
 
         Use it bare (`@agent.tool`) or with options (`@agent.tool(requires_approval=True)`).
         `strict_schema` is the one of `Tool`; left out, it is the agent's `strict_tool_schemas`.
+        `validate_arguments` likewise; left out, it is the agent's `validate_tool_arguments`.
         """
         strict = self.strict_tool_schemas if strict_schema is None else strict_schema
+        validate = self.validate_tool_arguments if validate_arguments is None else validate_arguments
 
         def register(func: Callable) -> Callable:
-            self.tools = list(self.tools) + [Tool(func, requires_approval=requires_approval, strict_schema=strict)]
+            self.tools = list(self.tools) + [
+                Tool(func, requires_approval=requires_approval, strict_schema=strict, validate_arguments=validate)
+            ]
             self.llm.tools = self._llm_tools(self.tools)
             self.llm.tool_choice = self.tool_choice
             return func
@@ -1524,7 +1584,13 @@ class Agent:
         if self.on_context_usage is not None:
             self.on_context_usage(usage)
         warning = self._limit_warning(usage, turns_left)
-        base = self._base_system_prompt or self.history.system_prompt or ""
+        if self.dynamic_instructions is not None:
+            # The prompt of the run, never the one of the previous turn: its instructions are not kept.
+            base = self._base_system_prompt or ""
+            if self._turn_instructions:
+                base = f"{base}\n\n{self._turn_instructions}".strip()
+        else:
+            base = self._base_system_prompt or self.history.system_prompt or ""
         self.history.system_prompt = f"{base}\n\n{warning}".strip() if warning else base
 
     def _pin_task(self, messages: List[Message]) -> None:
@@ -2417,6 +2483,7 @@ class Agent:
             num_turns_available -= 1
             self._configure_llm_for_turn(structured=force_structured)
             self._offer_tools()
+            self._prepare_instructions()
             self._before_request(num_turns_available)
 
             # format messages
@@ -2486,6 +2553,7 @@ class Agent:
                     verdict = self._judge_output(answer, parsed_data, is_valid, output_retries_used)
                     if verdict.correction is not None:
                         output_retries_used += 1
+                        agent_response.output_retries = output_retries_used
                         self.history.add_message(Message(role="user", content=verdict.correction))
                         continue
                     answer, parsed_data, refused = verdict.content, verdict.parsed, verdict.refused
@@ -2635,6 +2703,7 @@ class Agent:
             num_turns_available -= 1
             self._configure_llm_for_turn(structured=force_structured)
             await self._aoffer_tools()
+            await self._aprepare_instructions()
             self._before_request(num_turns_available)
 
             await self.history.acompact()
@@ -2699,6 +2768,7 @@ class Agent:
                     verdict = await self._ajudge_output(answer, parsed_data, is_valid, output_retries_used)
                     if verdict.correction is not None:
                         output_retries_used += 1
+                        agent_response.output_retries = output_retries_used
                         self.history.add_message(Message(role="user", content=verdict.correction))
                         continue
                     answer, parsed_data, refused = verdict.content, verdict.parsed, verdict.refused
@@ -2843,6 +2913,7 @@ class Agent:
             num_turns_available -= 1
             self._configure_llm_for_turn(structured=force_structured)
             self._offer_tools()
+            self._prepare_instructions()
             self._before_request(num_turns_available)
 
             self.history.compact()
@@ -2932,6 +3003,7 @@ class Agent:
                     if verdict.correction is not None:
                         agent_response.parsed = None
                         output_retries_used += 1
+                        agent_response.output_retries = output_retries_used
                         self.history.add_message(Message(role="user", content=verdict.correction))
                         continue
                     full_content, refused = verdict.content, verdict.refused
@@ -3081,6 +3153,7 @@ class Agent:
             num_turns_available -= 1
             self._configure_llm_for_turn(structured=force_structured)
             await self._aoffer_tools()
+            await self._aprepare_instructions()
             self._before_request(num_turns_available)
 
             await self.history.acompact()
@@ -3170,6 +3243,7 @@ class Agent:
                     if verdict.correction is not None:
                         agent_response.parsed = None
                         output_retries_used += 1
+                        agent_response.output_retries = output_retries_used
                         self.history.add_message(Message(role="user", content=verdict.correction))
                         continue
                     full_content, refused = verdict.content, verdict.refused

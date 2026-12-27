@@ -47,6 +47,22 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   replaced by values) and whose model must keep reading its own form. The caller receives the
   validators' result either way, and a refused answer is recorded the same way in both modes. Also
   `output_history` in `harness.yaml` and in a subagent's `AGENT.md`.
+- `AgentResponse.output_retries`: the number of corrections the output validators asked for in
+  the run.
+- `Agent(dynamic_instructions=...)`: a function `(ctx: RunContext) -> str | None`, sync or async,
+  called before every model request. The text it returns is added to the end of the system prompt
+  for that request only; the rest of the prompt is unchanged. In a durable run it is called in the
+  workflow. Also `dynamic_instructions` in `harness.yaml` and in a subagent's `AGENT.md`.
+- Validation of tool arguments, opt-in: `Tool(function, validate_arguments=True)`, `BaseTool`
+  subclasses, `@agent.tool(validate_arguments=True)`, and `Agent(validate_tool_arguments=True)` as
+  the default of `@agent.tool`. The arguments the model sends are checked against the annotations
+  with pydantic and converted (`"2025"` becomes `2025`); arguments that do not fit are not passed
+  to the tool, and the model reads what is wrong as the result of its call (`ModelRetry`). Works in
+  a durable run. Meant for tools with `strict_schema=True`. Without the option nothing is validated
+  or converted, as before.
+- `gwenflow.testing`: `ScriptedModel`, a model that plays a script of turns (texts, `tool_call(...)`,
+  `ModelResponse`s, functions) and records the requests, the tools offered and the system prompts,
+  to test an agent or a harness without a provider.
 - `ModelRetry` raised by a tool: its message is the result of the tool call, the tool is not run
   again in place, and `ctx.retry` counts the calls sent back since the tool last succeeded. Works
   in a durable run.

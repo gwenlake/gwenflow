@@ -181,6 +181,10 @@ class Ledger(AgentWorkflow):
   model object. `output_history` applies as in any run: the workflow writes the
   history. A validator that raises anything but `ModelRetry` fails the activity,
   which Temporal retries (3 attempts by default) before the run fails.
+- **`validate_arguments`** is applied in the tool's activity: arguments that do not fit
+  complete the activity with the message the model reads, as a `ModelRetry` does.
+- **`dynamic_instructions` runs in the workflow**, before each model request, under the
+  same rules as `prepare_tools` below.
 - **`prepare_tools` runs in the workflow**, before each model request, and the
   `model_request` activity is sent the names of the tools it kept. Like any workflow
   code it is replayed: it must be deterministic and do no I/O, so it decides from

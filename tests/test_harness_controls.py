@@ -421,3 +421,49 @@ def test_a_harness_agent_keeps_the_models_text_in_its_history(root, path):
 
     assert response.content == "Result: 1 250 €. -- checked"
     assert agent.history.messages[-1].content == "Result: {F1}."
+
+
+# ---------------------------------------------------------------------------
+# dynamic_instructions, and a harness run on the scripted model of gwenflow.testing
+# ---------------------------------------------------------------------------
+
+NOTES = """
+from gwenflow import RunContext
+
+
+def about_documents(ctx: RunContext[dict]):
+    return "A document is attached." if ctx.deps["documents"] else None
+"""
+
+
+def test_the_definition_names_the_instructions_of_each_turn(root):
+    from gwenflow.testing import ScriptedModel
+
+    _write(root, "functions/notes.py", NOTES)
+    _write(
+        root,
+        "harness.yaml",
+        CONTROLS + "instructions: You are an accountant.\ndynamic_instructions: notes.about_documents\n",
+    )
+    harness = Harness.load(root)
+    assert harness.config.dynamic_instructions == "notes.about_documents"
+    assert "dynamic_instructions" in harness_json_schema()["properties"]
+
+    model = ScriptedModel(["Result: {F1}.", "Result: {F1}."])
+    agent = harness.build_agent(llm=model)
+    assert agent.dynamic_instructions is harness.functions["notes.about_documents"]
+
+    agent.run("go", deps=_deps(documents=True))
+    agent.run("again", deps=_deps())
+    with_document, without = model.system_prompts
+    assert with_document.endswith("A document is attached.") and with_document.startswith(without)
+    assert "A document is attached." not in without
+
+    replaced = harness.build_agent(llm=ScriptedModel([]), dynamic_instructions=lambda ctx: "x")  # the code wins
+    assert replaced.dynamic_instructions is not harness.functions["notes.about_documents"]
+
+
+def test_an_unknown_instructions_function_is_refused(root):
+    _write(root, "harness.yaml", "model: gpt-5-mini\ndynamic_instructions: notes.nowhere\n")
+    with pytest.raises(HarnessError, match="dynamic_instructions"):
+        Harness.load(root)

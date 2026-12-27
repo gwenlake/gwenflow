@@ -353,6 +353,8 @@ class AgentResponse:
     usage: AgentUsage = field(default_factory=AgentUsage)
     delegation_usage: AgentUsage = field(default_factory=AgentUsage)
     created_at: datetime = field(default_factory=now_utc)
+    output_retries: int = 0
+    """Corrections the output validators asked for in this run (at most the agent's `output_retries`)."""
 
     def to_dict(self) -> dict[str, Any]:
         return _asdict(self)

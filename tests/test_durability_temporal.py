@@ -1948,3 +1948,88 @@ def test_what_the_history_keeps_in_a_durable_run(mode):
     assert content == "réponse 1 [validée pour ACME]"  # the caller receives the validators' result in both modes
     # The accepted answer in the history: as rewritten in the activity, or as the model wrote it.
     assert assistant_texts == [content if mode == "returned" else "réponse 1"]
+
+
+# -- validate_arguments and dynamic_instructions in a durable run ---------------
+
+PROMPTS = []
+
+
+class CheckedChat(ChatBase):
+    """Calls `add_year` with a bad argument, then a good one, then answers; records the system prompts."""
+
+    async def ainvoke(self, input=None, **kw):
+        PROMPTS.append(next((m.get("content") for m in input if m.get("role") == "system"), None))
+        results = [m.get("content") for m in input if m.get("role") == "tool"]
+        if len(results) == 0:
+            return ModelResponse(parts=[ToolCall(id="c1", name="add_year", arguments='{"year": "soon"}')])
+        if len(results) == 1:
+            return ModelResponse(parts=[ToolCall(id="c2", name="add_year", arguments='{"year": "2025"}')])
+        return ModelResponse(parts=[TextContent(content=" | ".join(results))])
+
+    def invoke(self, *a, **k):
+        raise NotImplementedError
+
+    def stream(self, *a, **k):
+        raise NotImplementedError
+
+    async def astream(self, *a, **k):
+        raise NotImplementedError
+        yield
+
+
+def add_year(year: int) -> str:
+    """The year after."""
+    return str(year + 1)
+
+
+def turn_note(ctx: RunContext[dict]) -> str:
+    return f"Tool results so far: {len([m for m in ctx.messages if m.role == 'tool'])}."
+
+
+CHECKED_AGENT = Agent(
+    name="checked",
+    llm=CheckedChat(model="gpt-5-mini", context_window=128000),
+    instructions="You count years.",
+    tools=[Tool(add_year, strict_schema=True, validate_arguments=True)],
+    dynamic_instructions=turn_note,
+    history=_history(),
+    durability=TemporalDurability(),
+)
+
+
+@workflow.defn
+class CheckedWorkflow(AgentWorkflow):
+    __gwenflow_agents__ = [CHECKED_AGENT]
+
+    @workflow.run
+    async def run(self) -> list:
+        response = await self.run_agent(CHECKED_AGENT, "2025 ?", deps={"client": "ACME"})
+        return [response.content, response.output_retries]
+
+
+def test_validated_arguments_and_dynamic_instructions_in_a_durable_run():
+    PROMPTS.clear()
+
+    async def go():
+        async with await _env() as env:
+            opts = _options(CheckedWorkflow)
+            async with Worker(env.client, task_queue="q", **opts):
+                out = await env.client.execute_workflow(
+                    CheckedWorkflow.run, id="wf-checked", task_queue="q", execution_timeout=timedelta(seconds=40)
+                )
+                history = await env.client.get_workflow_handle("wf-checked").fetch_history()
+                await Replayer(workflows=opts["workflows"], workflow_runner=opts["workflow_runner"]).replay_workflow(
+                    history
+                )
+                return out
+
+    content, output_retries = asyncio.run(go())
+
+    # The bad call never reached the tool: the model read what was wrong, and the good one was converted.
+    refused, accepted = content.split(" | ")
+    assert refused.startswith("Invalid arguments for tool 'add_year':") and "- year:" in refused
+    assert accepted == "2026"
+    assert output_retries == 0
+    # The instructions of each turn were computed in the workflow and sent with each model request.
+    assert [p.rsplit("\n\n", 1)[-1] for p in PROMPTS] == [f"Tool results so far: {n}." for n in (0, 1, 2)]

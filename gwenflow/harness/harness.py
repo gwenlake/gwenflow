@@ -13,7 +13,8 @@ my_harness/
 ├── tools/*.py              tools: a module-level `tools` list, else every public annotated
 │                           and documented function
 └── functions/*.py          the functions the definitions name (`prepare_tools: file.function`,
-                            `output_validators`, `on_output_invalid`); never offered to the model
+                            `dynamic_instructions`, `output_validators`, `on_output_invalid`);
+                            never offered to the model
 ```
 
 An agent can also be one file: a Pydantic AI spec (``agent.yaml``, ``.json``), or a markdown
@@ -499,13 +500,17 @@ def _function(functions: Dict[str, Callable], reference: str, where: str) -> Cal
 
 def _controls(config: Any, functions: Dict[str, Callable], where: str, *, in_directory: bool = True) -> Dict[str, Any]:
     """The `Agent` arguments for the controls a definition sets, its function names resolved."""
-    named = [config.prepare_tools, config.on_output_invalid, *config.output_validators]
+    named = [config.dynamic_instructions, config.prepare_tools, config.on_output_invalid, *config.output_validators]
     if not in_directory and any(named):
         raise HarnessError(
-            f"{where}: `prepare_tools`, `output_validators` and `on_output_invalid` name functions of the "
+            f"{where}: `dynamic_instructions`, `prepare_tools`, `output_validators` and `on_output_invalid` name functions of the "
             "`functions/` folder of a harness directory; with an agent file, pass them to `build_agent`"
         )
     params: Dict[str, Any] = {}
+    if config.dynamic_instructions:
+        params["dynamic_instructions"] = _function(
+            functions, config.dynamic_instructions, f"{where}: dynamic_instructions"
+        )
     if config.prepare_tools:
         params["prepare_tools"] = _function(functions, config.prepare_tools, f"{where}: prepare_tools")
     if config.output_validators:

@@ -626,3 +626,28 @@ def test_without_validators_the_setting_changes_nothing():
 def test_an_unknown_output_history_is_refused_when_the_agent_is_built():
     with pytest.raises(ValueError, match=r"`output_history` is 'raw': it is 'returned' \(the default\) or 'model'"):
         _agent([], output_history="raw")
+
+
+# ---------------------------------------------------------------------------
+# response.output_retries: the corrections the validators asked for
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("path", PATHS)
+def test_the_response_counts_the_corrections(path):
+    accepted = _run(_agent([_turn(GOOD)], output_validators=[cite_figures]), path, deps=Session())
+    corrected = _run(
+        _agent([_turn(BAD), _turn(BAD), _turn(GOOD)], output_validators=[cite_figures], output_retries=3),
+        path,
+        deps=Session(),
+    )
+    refused = _run(_agent([_turn(BAD), _turn(BAD)], output_validators=[cite_figures]), path, deps=Session())
+
+    assert accepted.output_retries == 0
+    assert corrected.output_retries == 2 and corrected.finish_reason == "stop"
+    assert refused.output_retries == 1 and refused.finish_reason == "output_invalid"
+    assert corrected.to_dict()["output_retries"] == 2
+
+
+def test_a_run_without_validators_counts_no_correction():
+    assert _agent([_turn("ok")]).run("go").output_retries == 0

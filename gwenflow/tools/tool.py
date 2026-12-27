@@ -9,13 +9,14 @@ import json
 import re
 import types
 import typing
+import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import Any, Iterator
 
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError, create_model
 from tenacity import RetryError, retry, retry_if_not_exception_type, stop_after_attempt, wait_exponential
 
 from gwenflow.exceptions import ModelRetry
@@ -295,6 +296,53 @@ def function_to_json_schema(func, name: str = None, description: str = None, str
     }
 
 
+def arguments_model(func: Callable[..., Any], name: str, context_param: str | None = None) -> type[BaseModel]:
+    """The pydantic model the arguments of a tool are validated against.
+
+    One field per parameter of `func`, with its annotation and its default; the
+    `RunContext` parameter is left out. Arguments the function does not have
+    are refused, unless it takes `**kwargs`.
+    """
+    resolved = _resolved_annotations(func)
+    fields: dict[str, Any] = {}
+    extra = "forbid"
+    for param in inspect.signature(func).parameters.values():
+        if param.name in ("self", "cls") or param.name == context_param:
+            continue
+        if param.kind is inspect.Parameter.VAR_KEYWORD:
+            extra = "allow"
+            continue
+        if param.kind is inspect.Parameter.VAR_POSITIONAL:
+            continue
+        annotation = resolved.get(param.name, param.annotation)
+        if annotation is inspect.Parameter.empty:
+            annotation = Any
+        fields[param.name] = (annotation, ... if param.default is inspect.Parameter.empty else param.default)
+    config = ConfigDict(extra=extra, arbitrary_types_allowed=True, protected_namespaces=())
+    try:
+        with warnings.catch_warnings():  # a parameter may be called `schema` or `json`
+            warnings.simplefilter("ignore", UserWarning)
+            model = create_model(f"{name}_arguments", __config__=config, **fields)
+            model.model_rebuild(force=True)  # an annotation that cannot be resolved fails here
+            return model
+    except Exception as e:  # an annotation pydantic cannot build a validator for
+        raise TypeError(
+            f"Tool {name!r}: `validate_arguments=True` needs annotations pydantic can validate ({e})."
+        ) from e
+
+
+def _invalid_arguments(name: str, error: ValidationError) -> str:
+    """What the model reads when the arguments it sent do not fit the tool."""
+    lines = []
+    for item in error.errors(include_url=False):
+        where = ".".join(str(part) for part in item["loc"]) or "arguments"
+        line = f"- {where}: {item['msg']}"
+        if item["type"] not in ("missing", "extra_forbidden"):
+            line += f" (received {item['input']!r})"
+        lines.append(line)
+    return f"Invalid arguments for tool '{name}':\n" + "\n".join(lines) + "\nCorrect them and call the tool again."
+
+
 @dataclass
 class ToolReturn:
     """A tool result that carries data for the application next to what the model reads.
@@ -327,8 +375,31 @@ class BaseTool(ABC):
     strings, `Optional[int]` an integer, `Literal` an enum) instead of sending as
     `"string"` everything but the bare types. The tool then receives what the schema
     says: a list, an integer. See `function_to_json_schema`."""
+    validate_arguments: bool = field(default=False, kw_only=True)
+    """The arguments the model sends are validated against the annotations before the tool
+    runs, and converted to them (`"2025"` becomes `2025` for an `int`). Arguments that do
+    not fit are not passed to the tool: the model reads what is wrong (`ModelRetry`) and
+    calls again. Meant for tools whose schema follows the annotations (`strict_schema`)."""
     _context_param: str | None = field(default=None, init=False, repr=False)
     """Name of the parameter that takes the `RunContext`, when the tool asks for one."""
+    _arguments_model: Any = field(default=None, init=False, repr=False)
+    """The model `validate_arguments` checks the arguments against."""
+
+    def _implementation(self) -> Callable[..., Any]:
+        """The function whose signature describes the tool."""
+        return self._run
+
+    def _validated(self, kwargs: dict[str, Any]) -> dict[str, Any]:
+        """The arguments to run the tool with: as sent, or validated and converted."""
+        if not self.validate_arguments:
+            return kwargs
+        if self._arguments_model is None:
+            self._arguments_model = arguments_model(self._implementation(), self.name, self._context_param)
+        try:
+            checked = self._arguments_model.model_validate(kwargs)
+        except ValidationError as e:
+            raise ModelRetry(_invalid_arguments(self.name, e)) from e
+        return {key: getattr(checked, key, value) for key, value in kwargs.items()}
 
     def __post_init__(self):
         self._context_param = context_parameter(self._run)
@@ -339,6 +410,8 @@ class BaseTool(ABC):
             self.description = self.function_schema["function"]["description"]
         if self.parameters is None:
             self.parameters = self.function_schema["function"]["parameters"]
+        if self.validate_arguments:  # a signature that cannot be validated is refused now, not on a call
+            self._arguments_model = arguments_model(self._implementation(), self.name, self._context_param)
 
     @property
     def takes_context(self) -> bool:
@@ -410,6 +483,7 @@ class BaseTool(ABC):
         return self._cast_response_to_str(response)
 
     def run(self, **kwargs: Any) -> str | ToolReturn:
+        kwargs = self._validated(kwargs)
         attempts = self._max_attempts()
         _retry = retry(
             stop=stop_after_attempt(attempts),
@@ -430,6 +504,7 @@ class BaseTool(ABC):
         return await self._arun_with_retries(self._arun, **kwargs)
 
     async def _arun_with_retries(self, function: Callable, /, **kwargs: Any) -> str | ToolReturn:
+        kwargs = self._validated(kwargs)
         attempts = self._max_attempts()
         _retry = retry(
             stop=stop_after_attempt(attempts),
@@ -460,6 +535,7 @@ class Tool(BaseTool):
         max_retries: int | None = 3,
         requires_approval: bool = False,
         strict_schema: bool = False,
+        validate_arguments: bool = False,
     ):
         self.function = function
         self.name = name
@@ -470,7 +546,12 @@ class Tool(BaseTool):
         self.max_retries = max_retries
         self.requires_approval = requires_approval
         self.strict_schema = strict_schema
+        self.validate_arguments = validate_arguments
+        self._arguments_model = None
         self.__post_init__()
+
+    def _implementation(self) -> Callable[..., Any]:
+        return self.function if self.function is not None else self._run
 
     def __post_init__(self):
         if self.function is not None:
@@ -482,6 +563,8 @@ class Tool(BaseTool):
                 self.description = self.function_schema["function"]["description"]
             if self.parameters is None:
                 self.parameters = self.function_schema["function"]["parameters"]
+            if self.validate_arguments:
+                self._arguments_model = arguments_model(self.function, self.name, self._context_param)
         else:
             super().__post_init__()
 

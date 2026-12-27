@@ -5,7 +5,7 @@ frontmatter) and the frontmatter of ``subagents/<name>/AGENT.md``. Shared with P
 ``model``, ``name``, ``description``, ``instructions``, ``model_settings``, ``capabilities``,
 ``output_schema``, ``metadata``. Added by gwenflow: ``version``, ``templating``, ``max_turns``,
 ``guardrails``, ``knowledge``, ``tool_guidance``, ``long_term_memory``, and the controls of a run:
-``prepare_tools``, ``output_validators``, ``output_retries``, ``on_output_invalid``, ``output_history``. Unknown keys
+``dynamic_instructions``, ``prepare_tools``, ``output_validators``, ``output_retries``, ``on_output_invalid``, ``output_history``. Unknown keys
 are refused.
 """
 
@@ -104,6 +104,8 @@ class _Settings(_Strict):
     model_settings: Dict[str, Any] = Field(default_factory=dict)
     """Set on the chat backend: ``temperature``, ``max_tokens``, ``reasoning_effort``, ..."""
     max_turns: Optional[int] = None
+    dynamic_instructions: Optional[str] = None
+    """gwenflow: the function that returns the instructions added to the prompt on each turn."""
     prepare_tools: Optional[str] = None
     """gwenflow: the function that chooses the tools offered to the model on each turn. As the
     other functions below, it is named ``file.function`` and lives in ``functions/file.py`` of

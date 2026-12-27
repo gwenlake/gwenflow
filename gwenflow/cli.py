@@ -118,6 +118,7 @@ def harness_check(path):
     table.add_row("tools", ", ".join(t.name + (" (approval)" if t.requires_approval else "") for t in h.tools) or "-")
     table.add_row("mcp servers", ", ".join(c.id or c.url or c.command for c in h.mcp_servers) or "-")
     table.add_row("output schema", "yes" if h.config.output_schema is not None else "-")
+    table.add_row("dynamic_instructions", h.config.dynamic_instructions or "-")
     table.add_row("prepare_tools", h.config.prepare_tools or "-")
     table.add_row("output validators", ", ".join(h.config.output_validators) or "-")
     console.print(table)

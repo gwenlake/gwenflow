@@ -318,7 +318,10 @@ class TemporalDurability:
                 tool = {t.name: t for t in durability._target.tools}[request["name"]]
             else:
                 tool = await asyncio.to_thread(durability._mcp_tool, server, request["name"])
-            arguments = request["arguments"]
+            try:
+                arguments = tool._validated(request["arguments"])  # `validate_arguments`, as `tool.run` does
+            except ModelRetry as retry:
+                return {MODEL_RETRY_RESULT: retry.message}
             if tool.takes_context:
                 if "context" not in request:
                     raise ApplicationError(
