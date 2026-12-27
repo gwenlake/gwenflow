@@ -21,6 +21,10 @@ class RunContext(Generic[DepsT]):
             return ctx.deps.total(prefixes)
 
         agent.run("...", deps=session)
+
+    In a durable run (Temporal) the tool runs in an activity: `deps` is the
+    serializable value given to the run, or what `deps_factory` makes of it,
+    and `messages` and `usage` are not available (see docs/durability.md).
     """
 
     deps: DepsT = None

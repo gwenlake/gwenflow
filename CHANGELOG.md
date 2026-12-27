@@ -15,9 +15,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   model reads. It holds `deps`, `messages`, `usage`, `tool_name`, `tool_call_id`, `run_id` and
   `retry` (the attempt number of the call). Function tools, `BaseTool` subclasses, harness tools
   and skill script tools can take it; a teammate or a sub-agent receives the same `deps`. Nothing
-  changes for an agent that passes no `deps` and for a tool that takes no context. In a durable
-  run (Temporal) a call to a context tool fails the run with a `RunContextNotSupported` error:
-  the context does not cross the activity boundary yet.
+  changes for an agent that passes no `deps` and for a tool that takes no context.
+- `RunContext` in a durable run (Temporal): a tool that takes a context receives it in its
+  activity. `deps` must be serializable by the workflow's data converter and is refused when the
+  run starts otherwise (`DepsNotSerializable`); `TemporalDurability(deps_factory=...)`, sync or
+  async, builds the tool's `ctx.deps` on the worker from the value the workflow carries.
+  `ctx.retry` follows the attempts of the activity. `ctx.messages` and `ctx.usage` do not cross
+  the activity boundary: reading them raises `RunContextFieldUnavailable`.
+  `AgentWorkflow.run_agent(..., deps=...)` keeps `deps` across an approval wait. A tool without a
+  context sends the same activity request as before, so running workflows replay unchanged.
 - Model catalog, verified on 2026-12-15. New: `gpt-6.3-astra`, `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6.1-terra`,
   `gpt-6-cyber`, `gpt-5.6-cyber`, `gpt-5.3-codex`, `gpt-5.1`, `claude-fable-5-2`, `claude-mythos-5-2`,
   `gemini-4-carbon`, `gemini-4-neon`, `gemini-4-hydrogen`, `gemini-3.7-flash`, `mistral-medium-3-5`,

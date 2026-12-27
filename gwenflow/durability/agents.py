@@ -9,11 +9,12 @@ from typing import TYPE_CHECKING, Any, ClassVar, Dict, List, Optional, Union
 
 from pydantic import TypeAdapter
 from temporalio import workflow
-from temporalio.exceptions import ApplicationError
 
+from gwenflow.durability.context import context_request
 from gwenflow.durability.errors import GwenflowDurabilityError
 from gwenflow.llms.base import ChatBase
 from gwenflow.tools import BaseTool, ToolReturn
+from gwenflow.tools.tool import current_run_context
 from gwenflow.types import ModelResponse
 
 if TYPE_CHECKING:
@@ -80,11 +81,10 @@ class _ActivityTool(BaseTool):
 
     durability: TemporalDurability = None
     server: Optional[str] = None
-    takes_run_context: bool = False
 
     @classmethod
     def wrap(cls, target: BaseTool, durability: TemporalDurability) -> "_ActivityTool":
-        return cls(
+        tool = cls(
             name=target.name,
             description=target.description,
             parameters=target.parameters,
@@ -92,8 +92,9 @@ class _ActivityTool(BaseTool):
             max_retries=target.max_retries,
             requires_approval=target.requires_approval,
             durability=durability,
-            takes_run_context=target.takes_context,
         )
+        tool._context_param = target._context_param  # the agent binds the run's context around the call
+        return tool
 
     @classmethod
     def for_mcp(cls, definition: Dict[str, Any], durability: TemporalDurability) -> "_ActivityTool":
@@ -117,17 +118,14 @@ class _ActivityTool(BaseTool):
         raise GwenflowDurabilityError(f"Tool {self.name!r} must be awaited (`arun`) inside a workflow.")
 
     async def arun(self, **kwargs: Any) -> Union[str, ToolReturn, None]:
-        if self.takes_run_context:
-            # The tool runs in an activity, in another process than the run and its `deps`.
-            raise ApplicationError(
-                f"Tool {self.name!r} takes a RunContext, which is not supported yet in a durable run: "
-                "the context and its `deps` do not cross the activity boundary.",
-                type="RunContextNotSupported",
-                non_retryable=True,
-            )
         request = {"name": self.name, "arguments": kwargs}
         if self.server is not None:
             request["server"] = self.server
+        if self.takes_context:
+            # Only for a tool that takes a context: the request of the others must not
+            # change, or the workflows already running would not replay.
+            request["arguments"] = {k: v for k, v in kwargs.items() if k != self._context_param}
+            request["context"] = context_request(current_run_context(), self.name)
         result = await workflow.execute_activity(
             self.durability._activity_name("call_tool"),
             request,
@@ -214,13 +212,17 @@ class AgentWorkflow:
     def get_pending_approvals(self) -> List[Dict[str, Any]]:
         return self.pending_approvals
 
-    async def run_agent(self, agent: Any, input: Any, timeout: Optional[timedelta] = None) -> Any:
-        """Run `agent` (its per-workflow copy, see `TemporalDurability`), waiting durably on each approval."""
-        response = await agent.arun(input)
+    async def run_agent(self, agent: Any, input: Any, timeout: Optional[timedelta] = None, deps: Any = None) -> Any:
+        """Run `agent` (its per-workflow copy, see `TemporalDurability`), waiting durably on each approval.
+
+        `deps` is given to the run and to each of its resumptions after an approval.
+        """
+        run_deps = {} if deps is None else {"deps": deps}
+        response = await agent.arun(input, **run_deps)
         while response.pending_approvals:
             self.pending_approvals = [a.to_dict() for a in response.pending_approvals]
             ids = [a["tool_call_id"] for a in self.pending_approvals]
             await workflow.wait_condition(lambda ids=ids: all(i in self._decisions for i in ids), timeout=timeout)
             self.pending_approvals = []
-            response = await agent.arun(None, approvals={i: self._decisions[i] for i in ids})
+            response = await agent.arun(None, approvals={i: self._decisions[i] for i in ids}, **run_deps)
         return response

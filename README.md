@@ -231,7 +231,7 @@ agent.run("What are the sales of the year?", deps=session)
 - `deps` is an argument of `run`, `arun`, `run_stream` and `arun_stream`, and it lasts one run: a run that resumes after an approval is given `deps` again. `Tool(function)` and `BaseTool` subclasses (`_run(self, ctx: RunContext[...], ...)`) take the context the same way, and so do the tools of a harness or of a skill's scripts.
 - `ctx` also holds `messages` (the history when the tool is called), `usage` (the run's usage so far), `tool_name`, `tool_call_id`, `run_id` and `retry`, the attempt number of the call: 0 at first, then 1, 2... when the tool raised and is run again (`max_retries`).
 - A teammate (`team`) or a sub-agent (`subagents`) the run delegates to receives the same `deps` object.
-- In a durable run (Temporal), a tool that takes a context is not supported yet: see [docs/durability.md](docs/durability.md#not-supported-yet).
+- In a durable run (Temporal), the tool runs in an activity: `deps` must be serializable, `TemporalDurability(deps_factory=...)` can load the object on the worker, and `ctx.messages` and `ctx.usage` are not available. See [docs/durability.md](docs/durability.md#run-context-and-deps).
 
 `response.finish_reason` tells how the run ended: `"stop"`, `"length"` when the final answer was cut by the model's output token limit, `"content_filter"` when the provider's filter stopped it (`content` holds what was produced in both cases; a run whose tool calls are cut twice in a row also ends with `"length"`), `"max_turns"`, `"approval_required"` or `"interrupted"`.
 

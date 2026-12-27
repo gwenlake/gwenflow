@@ -116,6 +116,59 @@ print(await handle.result())
 If `timeout` expires before every pending call is decided, `run_agent` raises
 `asyncio.TimeoutError`.
 
+### Run context and `deps`
+
+A tool that takes a `RunContext` (see the README) works in a durable run, with one
+difference that comes from where things run: the agent loop is in the workflow, the tool
+in an activity, in another process. What the tool reads of the run travels inside the
+activity request.
+
+```python
+async def load_session(value: dict) -> Session:        # runs on the worker, in the activity: I/O is allowed
+    return await sessions.load(value["conversation_id"])
+
+
+agent = Agent(name="ledger", llm=..., tools=[...], durability=TemporalDurability(deps_factory=load_session))
+
+
+@workflow.defn
+class Ledger(AgentWorkflow):
+    __gwenflow_agents__ = [agent]
+
+    @workflow.run
+    async def run(self, prompt: str, conversation_id: str) -> str:
+        response = await self.run_agent(agent, prompt, deps={"conversation_id": conversation_id})
+        return response.content
+```
+
+- **`deps` must be serializable** by the workflow's data converter: a dict, a pydantic
+  model, a dataclass, an id. Anything else is refused when the run starts, before the first
+  model request, with a non-retryable `DepsNotSerializable` error; it never fails later, in
+  the middle of a run. `deps` is recorded in the workflow history with each call to a
+  context tool: keep it small, and keep secrets out of it.
+- **`deps_factory`** (optional, sync or async) is called in the tool's activity with the
+  value the workflow carries, and what it returns is the tool's `ctx.deps`. Without it,
+  `ctx.deps` is the value as the data converter restores it: a model or a dataclass arrives
+  as a dict (`deps_factory=Session.model_validate` rebuilds it). In workflow code,
+  `deps` stays the value given to the run: the factory does I/O, which a workflow cannot.
+- **What a tool can read.** `ctx.deps`, `ctx.tool_name`, `ctx.tool_call_id` and `ctx.run_id`
+  cross the boundary, and `ctx.retry` follows the attempts of the activity (0, then 1, 2...
+  when Temporal retries it). `ctx.messages` and `ctx.usage` do not: the history can exceed
+  Temporal's payload limit, and the usage is counted in the workflow. Reading either one in
+  an activity raises a non-retryable `RunContextFieldUnavailable` error, which the model
+  reads as the tool's result, rather than returning an empty value that would pass for the
+  state of the run.
+- **A tool cannot change an object that lives in the workflow.** State that tools build up
+  during a conversation (the file being worked on, the figures already returned) must live
+  in a store that the factory reads and the tool writes (a database, Redis), keyed by
+  something in `deps`. Outside Temporal nothing changes: `deps` can be any live object, and
+  the factory is not used.
+- `AgentWorkflow.run_agent(agent, input, deps=...)` gives `deps` to the run and to each of
+  its resumptions after an approval. With `agent.arun()` called directly, pass `deps` again
+  when resuming.
+- A tool without a context sends the same activity request as before: the workflows
+  already running replay unchanged.
+
 ### Activity options
 
 ```python
@@ -287,13 +340,6 @@ raises `GwenflowDurabilityError` when the worker starts, and a run that still re
 such an agent fails at once with a non-retryable `UnsupportedAgent` error. The same
 applies to `context_window="auto"` and to MCP servers sharing a name. Inside a workflow,
 streaming and the synchronous API (`agent.run()`) raise `GwenflowDurabilityError`.
-
-A tool that takes a `RunContext` cannot be called in a workflow yet. The tool runs in the
-`call_tool` activity, in the worker's process, and the context of the run (its `deps`
-above all) lives in the workflow: nothing carries it across. `agent.arun(..., deps=...)`
-is accepted in a workflow, and the tools without a context work as before, but the first
-call to a context tool fails the run with a non-retryable `RunContextNotSupported` error
-that names the tool, before the tool runs. Outside a workflow, such an agent runs normally.
 
 ## Testing
 

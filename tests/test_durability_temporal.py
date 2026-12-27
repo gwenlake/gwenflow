@@ -1258,74 +1258,337 @@ def test_an_unsupported_agent_fails_the_run_instead_of_hanging():
 
 
 # ---------------------------------------------------------------------------
-# RunContext: not carried to activities yet
+# RunContext and deps: carried to the activity of a tool that takes a context
 # ---------------------------------------------------------------------------
 
 with workflow.unsafe.imports_passed_through():
     from gwenflow import RunContext
+    from gwenflow.durability.agents import _ActivityTool
+    from gwenflow.durability.context import UNAVAILABLE_FIELD, activity_context
+
+SEEN: list = []  # what the context tools read, in the activities
+
+
+@pytest.fixture(autouse=True)
+def reset_seen():
+    SEEN.clear()
+
+
+@dataclass
+class ClientRef:
+    """Serializable deps: what the workflow carries."""
+
+    client: str
+
+
+@dataclass
+class LedgerSession:
+    """What a tool works on, loaded on the worker by a `deps_factory`."""
+
+    client: str
+    loaded_by: str
+
+
+class Opaque:
+    """Deps the data converter cannot serialize."""
+
+
+def load_session(value: dict) -> LedgerSession:
+    return LedgerSession(client=value["client"], loaded_by="sync factory")
+
+
+async def aload_session(value: dict) -> LedgerSession:
+    return LedgerSession(client=value["client"], loaded_by="async factory")
 
 
 def get_scoped_rate(ctx: RunContext[dict], currency: str) -> str:
     """Exchange rate for a currency, for the client of the run."""
     CALLS["tool"] += 1
+    SEEN.append(
+        {
+            "deps": ctx.deps,
+            "tool_name": ctx.tool_name,
+            "tool_call_id": ctx.tool_call_id,
+            "retry": ctx.retry,
+            "run_id": ctx.run_id,
+        }
+    )
     return "1.08"
 
 
-scoped = Agent(
-    name="scoped",
-    llm=RateChat(model="gpt-5-mini", context_window=128000),
-    tools=[Tool(get_scoped_rate, name="get_currency_rate")],
-    history=_history(),
-    durability=TemporalDurability(),
+async def get_scoped_rate_async(ctx: RunContext[dict], currency: str) -> str:
+    """Exchange rate for a currency, for the client of the run. Async: the activity must await it."""
+    return get_scoped_rate(ctx, currency)
+
+
+def get_flaky_scoped_rate(ctx: RunContext[dict], currency: str) -> str:
+    """Exchange rate for a currency (its provider fails once)."""
+    CALLS["tool"] += 1
+    SEEN.append(ctx.retry)
+    if ctx.retry == 0:
+        raise ValueError("provider unavailable")
+    return "1.08"
+
+
+def get_rate_from_history(ctx: RunContext[dict], currency: str) -> str:
+    """Exchange rate for a currency, read from the history (which an activity does not have)."""
+    CALLS["tool"] += 1
+    return str(len(ctx.messages))
+
+
+def _scoped_agent(name, tool, **durability):
+    return Agent(
+        name=name,
+        llm=RateChat(model="gpt-5-mini", context_window=128000),
+        tools=[tool],
+        history=_history(),
+        durability=TemporalDurability(**durability),
+    )
+
+
+scoped = _scoped_agent("scoped", Tool(get_scoped_rate, name="get_currency_rate"))
+scoped_async = _scoped_agent("scoped-async", Tool(get_scoped_rate_async, name="get_currency_rate"))
+scoped_factory = _scoped_agent(
+    "scoped-factory", Tool(get_scoped_rate, name="get_currency_rate"), deps_factory=load_session
 )
+scoped_async_factory = _scoped_agent(
+    "scoped-async-factory", Tool(get_scoped_rate, name="get_currency_rate"), deps_factory=aload_session
+)
+scoped_flaky = _scoped_agent("scoped-flaky", Tool(get_flaky_scoped_rate, name="get_currency_rate", max_retries=2))
+scoped_history = _scoped_agent("scoped-history", Tool(get_rate_from_history, name="get_currency_rate"))
+scoped_approval = _scoped_agent(
+    "scoped-approval", Tool(get_scoped_rate, name="get_currency_rate", requires_approval=True)
+)
+
+SCOPED_AGENTS = {
+    "plain": scoped,
+    "async": scoped_async,
+    "factory": scoped_factory,
+    "async factory": scoped_async_factory,
+    "flaky": scoped_flaky,
+    "history": scoped_history,
+}
+DEPS = {
+    "dict": lambda: {"client": "ACME"},
+    "dataclass": lambda: ClientRef(client="ACME"),
+    "opaque": Opaque,
+    "none": lambda: None,
+}
 
 
 @workflow.defn
 class ScopedWorkflow(AgentWorkflow):
-    __gwenflow_agents__ = [scoped]
+    __gwenflow_agents__ = list(SCOPED_AGENTS.values())
+
+    @workflow.run
+    async def run(self, agent: str, deps: str) -> list:
+        response = await SCOPED_AGENTS[agent].arun("Taux EUR ?", deps=DEPS[deps]())
+        return [response.content, response.run_id]
+
+
+@workflow.defn
+class ScopedApprovalWorkflow(AgentWorkflow):
+    __gwenflow_agents__ = [scoped_approval]
 
     @workflow.run
     async def run(self, prompt: str) -> str:
-        return (await scoped.arun(prompt, deps={"client": "ACME"})).content
+        return (await self.run_agent(scoped_approval, prompt, deps={"client": "ACME"})).content
 
 
-def test_a_context_tool_runs_normally_outside_a_workflow():
-    seen = []
-
-    def rate(ctx: RunContext[dict], currency: str) -> str:
-        """Exchange rate for a currency."""
-        seen.append(ctx.deps)
-        return "1.08"
-
-    agent = Agent(
-        name="scoped-local",
-        llm=RateChat(model="gpt-5-mini", context_window=128000),
-        tools=[Tool(rate, name="get_currency_rate")],
-        history=_history(),
-        durability=TemporalDurability(),
-    )
-    response = asyncio.run(agent.arun("Taux EUR ?", deps={"client": "ACME"}))
-    assert response.content == "1 EUR = 1.08 USD"
-    assert seen == [{"client": "ACME"}]
+def _tool_requests(history) -> list:
+    """The request of each `call_tool` activity recorded in `history`."""
+    requests = []
+    for event in history.events:
+        if not event.HasField("activity_task_scheduled_event_attributes"):
+            continue
+        attributes = event.activity_task_scheduled_event_attributes
+        if attributes.activity_type.name.endswith("__call_tool"):
+            requests.extend(DataConverter.default.payload_converter.from_payloads(attributes.input.payloads))
+    return requests
 
 
-def test_a_context_tool_fails_a_durable_run_with_a_clear_error():
+def _run_scoped(agent, deps, workflow_id):
     async def go():
         async with await _env() as env:
-            async with Worker(env.client, task_queue="q", **_options(ScopedWorkflow)):
-                return await env.client.execute_workflow(
+            opts = _options(ScopedWorkflow)
+            async with Worker(env.client, task_queue="q", **opts):
+                out = await env.client.execute_workflow(
                     ScopedWorkflow.run,
-                    "Taux EUR ?",
-                    id="wf-scoped",
+                    args=[agent, deps],
+                    id=workflow_id,
                     task_queue="q",
-                    execution_timeout=timedelta(seconds=30),
+                    execution_timeout=timedelta(seconds=60),
                 )
+                history = await env.client.get_workflow_handle(workflow_id).fetch_history()
+                calls, seen = dict(CALLS), list(SEEN)
+                await Replayer(workflows=opts["workflows"], workflow_runner=opts["workflow_runner"]).replay_workflow(
+                    history
+                )
+                return out, history, calls, seen
 
+    return asyncio.run(go())
+
+
+@pytest.mark.parametrize("agent", ["plain", "async"])
+def test_a_context_tool_receives_the_deps_of_a_durable_run(agent):
+    (content, run_id), history, calls, seen = _run_scoped(agent, "dict", f"wf-scoped-{agent}")
+
+    assert content == "1 EUR = 1.08 USD"
+    assert seen == [
+        {
+            "deps": {"client": "ACME"},
+            "tool_name": "get_currency_rate",
+            "tool_call_id": "call_1",
+            "retry": 0,
+            "run_id": run_id,
+        }
+    ]
+    # The context travels in the activity request; the history of the conversation does not.
+    assert _tool_requests(history) == [
+        {
+            "name": "get_currency_rate",
+            "arguments": {"currency": "EUR"},
+            "context": {
+                "deps": {"client": "ACME"},
+                "tool_name": "get_currency_rate",
+                "tool_call_id": "call_1",
+                "retry": 0,
+                "run_id": run_id,
+            },
+        }
+    ]
+    assert CALLS == calls and SEEN == seen  # the replay ran no model and no tool
+
+
+def test_without_a_factory_the_tool_reads_deps_as_the_converter_restores_them():
+    _, _, _, seen = _run_scoped("plain", "dataclass", "wf-scoped-dataclass")
+    assert seen[0]["deps"] == {"client": "ACME"}  # a dataclass crosses as a dict: a `deps_factory` rebuilds it
+
+
+def test_a_run_without_deps_gives_the_tool_none():
+    (content, _), _, _, seen = _run_scoped("plain", "none", "wf-scoped-none")
+    assert content == "1 EUR = 1.08 USD"
+    assert seen[0]["deps"] is None
+
+
+@pytest.mark.parametrize(("agent", "loaded_by"), [("factory", "sync factory"), ("async factory", "async factory")])
+def test_deps_factory_builds_the_deps_on_the_worker(agent, loaded_by):
+    (content, _), history, _, seen = _run_scoped(agent, "dataclass", f"wf-scoped-{agent.replace(' ', '-')}")
+
+    assert content == "1 EUR = 1.08 USD"
+    assert seen[0]["deps"] == LedgerSession(client="ACME", loaded_by=loaded_by)
+    # The workflow carries the serializable value, never what the factory returns.
+    assert _tool_requests(history)[0]["context"]["deps"] == {"client": "ACME"}
+
+
+def test_deps_that_cannot_be_serialized_are_refused_when_the_run_starts():
     with pytest.raises(WorkflowFailureError) as failure:
-        asyncio.run(go())
+        _run_scoped("plain", "opaque", "wf-scoped-opaque")
 
     cause = failure.value.cause
     assert isinstance(cause, ApplicationError)
-    assert cause.type == "RunContextNotSupported"
-    assert "'get_currency_rate' takes a RunContext" in str(cause)
-    assert CALLS["tool"] == 0  # refused in the workflow: the tool never ran
+    assert cause.type == "DepsNotSerializable"
+    assert "Opaque" in str(cause) and "deps_factory" in str(cause)
+    assert CALLS == {"llm": 0, "tool": 0}  # refused before the first model request
+
+
+def test_retry_follows_the_attempts_of_the_activity():
+    (content, _), _, _, seen = _run_scoped("flaky", "dict", "wf-scoped-flaky")
+    assert content == "1 EUR = 1.08 USD"
+    assert seen == [0, 1]
+
+
+def test_reading_the_history_in_an_activity_fails_with_a_clear_error():
+    (content, _), _, calls, _ = _run_scoped("history", "dict", "wf-scoped-history")
+
+    # The model reads the error, as for any failing tool; the call is not retried.
+    assert "`ctx.messages` is not available to a tool in a durable run" in content
+    assert calls["tool"] == 1
+
+
+def test_a_tool_without_a_context_sends_the_same_request_as_before():
+    async def go():
+        async with await _env() as env:
+            async with Worker(env.client, task_queue="q", **_options(FinanceWorkflow)):
+                await env.client.execute_workflow(
+                    FinanceWorkflow.run,
+                    "Taux EUR ?",
+                    id="wf-unchanged",
+                    task_queue="q",
+                    execution_timeout=timedelta(seconds=40),
+                )
+                return await env.client.get_workflow_handle("wf-unchanged").fetch_history()
+
+    history = asyncio.run(go())
+    # Exactly what `_ActivityTool.arun` sent before the context existed, deps or not.
+    assert _tool_requests(history) == [{"name": "get_currency_rate", "arguments": {"currency": "EUR"}}]
+
+
+def test_run_agent_keeps_the_deps_across_an_approval_wait():
+    async def go():
+        async with await _env() as env:
+            async with Worker(env.client, task_queue="q2", **_options(ScopedApprovalWorkflow)):
+                handle = await env.client.start_workflow(
+                    ScopedApprovalWorkflow.run, "Taux EUR ?", id="wf-scoped-approval", task_queue="q2"
+                )
+                pending = []
+                for _ in range(100):
+                    pending = await handle.query(ScopedApprovalWorkflow.get_pending_approvals)
+                    if pending:
+                        break
+                    await asyncio.sleep(0.1)
+                seen_before_approval = list(SEEN)
+                await handle.signal(ScopedApprovalWorkflow.approve, args=[pending[0]["tool_call_id"], True])
+                return seen_before_approval, await handle.result()
+
+    seen_before_approval, result = asyncio.run(go())
+
+    assert seen_before_approval == []
+    assert result == "1 EUR = 1.08 USD"
+    # The tool ran in the run that resumed after the approval, which was given the deps again.
+    assert [s["deps"] for s in SEEN] == [{"client": "ACME"}]
+
+
+# -- no server ---------------------------------------------------------------
+
+
+def test_a_context_tool_runs_normally_outside_a_workflow():
+    session = LedgerSession(client="ACME", loaded_by="the application")
+    response = asyncio.run(scoped_factory.arun("Taux EUR ?", deps=session))
+    scoped_factory.history.reset()
+
+    assert response.content == "1 EUR = 1.08 USD"
+    # Outside a workflow nothing is serialized and the factory is not used: the tool reads the live object.
+    assert SEEN[0]["deps"] is session
+    assert SEEN[0]["run_id"] == response.run_id
+
+
+def test_the_activity_proxy_takes_the_context_of_the_tool_it_wraps():
+    assert _ActivityTool.wrap(Tool(get_scoped_rate), scoped.durability).takes_context
+    assert not _ActivityTool.wrap(Tool(get_currency_rate), finance.durability).takes_context
+    assert list(_ActivityTool.wrap(Tool(get_scoped_rate), scoped.durability).parameters["properties"]) == ["currency"]
+
+
+def test_the_context_of_an_activity():
+    request = {"deps": {"client": "ACME"}, "tool_name": "t", "tool_call_id": "c1", "retry": 0, "run_id": "r1"}
+
+    ctx = asyncio.run(activity_context(request, None, attempt=3))
+    assert (ctx.deps, ctx.tool_name, ctx.tool_call_id, ctx.run_id) == ({"client": "ACME"}, "t", "c1", "r1")
+    assert ctx.retry == 2  # the third attempt of the activity
+
+    assert asyncio.run(activity_context(request, load_session, attempt=1)).deps.loaded_by == "sync factory"
+    assert asyncio.run(activity_context(request, aload_session, attempt=1)).deps.loaded_by == "async factory"
+
+    for read in (
+        lambda: len(ctx.messages),
+        lambda: list(ctx.messages),
+        lambda: ctx.messages[-1],
+        lambda: bool(ctx.messages),
+        lambda: ctx.usage.requests,
+    ):
+        with pytest.raises(ApplicationError) as error:
+            read()
+        assert error.value.type == UNAVAILABLE_FIELD
+        assert error.value.non_retryable
+    assert "not available" in repr(ctx)  # a context can still be logged
+    assert dataclasses.replace(ctx, retry=1).deps == {"client": "ACME"}

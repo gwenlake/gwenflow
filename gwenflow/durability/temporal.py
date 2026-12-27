@@ -31,6 +31,7 @@ from gwenflow.durability.agents import (
     _query_text,
     _RecordedReads,
 )
+from gwenflow.durability.context import activity_context
 from gwenflow.durability.errors import GwenflowDurabilityError
 from gwenflow.durability.flows import FLOW_NODE_ACTIVITY, flow_node, node_activity_config
 from gwenflow.exceptions import BackgroundResponseTimeoutError
@@ -176,6 +177,12 @@ class TemporalDurability:
     suggests continuing as new. It should call `workflow.continue_as_new(...)`
     with what the workflow needs to resume (e.g. `[m.to_dict() for m in agent.history.messages]`)."""
 
+    deps_factory: Optional[Callable[[Any], Any]] = None
+    """Called on the worker, in the activity of a tool that takes a `RunContext`, with the
+    `deps` value of the run: what it returns (or resolves to, if async) is the tool's `ctx.deps`.
+    Use it to load the object a tool works on from the id the workflow carries. Without it,
+    `ctx.deps` is the value as the data converter restores it (a dict for a model or a dataclass)."""
+
     _target: Any = field(default=None, init=False, repr=False)
     _activities: List[Callable] = field(default_factory=list, init=False, repr=False)
     _copies: Any = field(default_factory=weakref.WeakKeyDictionary, init=False, repr=False)
@@ -297,8 +304,19 @@ class TemporalDurability:
                 tool = {t.name: t for t in durability._target.tools}[request["name"]]
             else:
                 tool = await asyncio.to_thread(durability._mcp_tool, server, request["name"])
+            arguments = request["arguments"]
+            if tool.takes_context:
+                if "context" not in request:
+                    raise ApplicationError(
+                        f"Tool {tool.name!r} takes a RunContext on this worker, but the workflow sent none: "
+                        "the workflow and the activity run different versions of the tool.",
+                        type="RunContextMissing",
+                        non_retryable=True,
+                    )
+                context = await activity_context(request["context"], durability.deps_factory, activity.info().attempt)
+                arguments = {**arguments, tool._context_param: context}
             # A single attempt: retries belong to Temporal, not to tenacity inside the activity.
-            result = tool._cast_result(await asyncio.to_thread(tool._run, **request["arguments"]))
+            result = tool._cast_result(await asyncio.to_thread(tool._run, **arguments))
             if isinstance(result, ToolReturn):
                 # Its metadata must be serializable by the workflow's data converter.
                 return {"return_value": result.return_value, "metadata": result.metadata}
@@ -413,6 +431,21 @@ class TemporalDurability:
             history.summary = data["summary"] or ""
             history._summarized_upto = data["summarized_upto"]
         return None
+
+    def check_deps(self, deps: Any) -> None:
+        """Refuse, when the run starts, `deps` that could not be sent to a tool's activity."""
+        if deps is None:
+            return
+        try:
+            workflow.payload_converter().to_payloads([deps])
+        except Exception as e:
+            raise ApplicationError(
+                f"The `deps` of a durable run must be serializable by the workflow's data converter "
+                f"(a dict, a pydantic model, a dataclass...): {type(deps).__name__} is not ({e}). "
+                "Pass an id and load the object on the worker with `TemporalDurability(deps_factory=...)`.",
+                type="DepsNotSerializable",
+                non_retryable=True,
+            ) from e
 
     async def before_run(self, agent: Any, input: Any = None) -> None:
         if getattr(agent, "_mcp_pending", False):

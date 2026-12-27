@@ -2226,6 +2226,9 @@ class Agent:
                 return await self.durability.workflow_agent(self).arun(
                     input, context=context, approvals=approvals, **self._deps_argument(deps)
                 )
+            check_deps = getattr(self.durability, "check_deps", None)
+            if check_deps is not None:
+                check_deps(deps)  # refused now, not in the middle of the run
             await self.durability.before_run(self, input)
         messages, task = self._run_input(input)
         sessions = await self._open_mcp_sessions() if self.mcp_servers else []
