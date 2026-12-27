@@ -876,6 +876,8 @@ agent = Agent(
 
 Without any of this, `Agent(llm=llm)` already compacts at 85 % of the window and summarizes with a copy of `llm`; `Agent(summarizer=cheaper_llm)` picks a cheaper model for the summaries. `agent.context_usage()` reports where the history stands, `agent.history.compact()` compacts on demand, and each compaction that triggers emits a `compact_messages` span with counts (never content).
 
+**Without network access.** By default the history counts tokens with tiktoken, which downloads its encoding the first time it is used. In a container or an air-gapped deployment that download fails: the count then falls back to an estimate from the length of the text (3 characters per token, on the high side so the history compacts early rather than overflowing), with one warning in the logs. To count exactly offline, ship the encoding files and set `TIKTOKEN_CACHE_DIR`, or give the history a `tokenizer_fn`.
+
 ## Telemetry & Observability
 
 Gwenflow ships with optional, standards-based tracing built on [OpenTelemetry](https://opentelemetry.io/) and the [OpenInference](https://github.com/Arize-ai/openinference) semantic conventions, so traces flow into **any** OTLP-compatible backend (Jaeger, Grafana Tempo, Arize Phoenix, Langfuse, Honeycomb, …).
