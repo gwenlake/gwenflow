@@ -62,7 +62,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   or converted, as before.
 - `gwenflow.testing`: `ScriptedModel`, a model that plays a script of turns (texts, `tool_call(...)`,
   `ModelResponse`s, functions) and records the requests, the tools offered and the system prompts,
-  to test an agent or a harness without a provider.
+  to test an agent or a harness without a provider. It accepts the settings of a real client
+  (`temperature`, `max_tokens`...), so a harness with `model_settings` loads on it.
 - `ModelRetry` raised by a tool: its message is the result of the tool call, the tool is not run
   again in place, and `ctx.retry` counts the calls sent back since the tool last succeeded. Works
   in a durable run.

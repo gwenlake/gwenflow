@@ -23,7 +23,7 @@ assert model.requests[1][-1].role == "tool"  # the second request carries the to
 import itertools
 import json
 from collections.abc import AsyncIterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from typing import Any, Callable, Iterator, List, Optional, Sequence, Union
 
 from gwenflow.llms.base import ChatBase
@@ -67,10 +67,41 @@ class ScriptedModel(ChatBase):
     `requests` holds the messages of each request, `tools_offered` the names of
     the tools offered with it and `system_prompts` its system prompt, in order.
     A request beyond the end of the script raises `ScriptExhaustedError`.
+
+    The settings of a real client (`temperature`, `max_tokens`, `reasoning_effort`...)
+    are accepted and kept, and change nothing in what is played. A harness applies its
+    `model_settings` to a copy of the model: read them on `agent.llm`.
     """
 
     chunk_size: int = 8
     """Characters per chunk when the agent streams: an answer arrives in several pieces."""
+
+    # The settings of the provider clients. They change nothing in what the script plays:
+    # they are kept so that a harness with `model_settings` loads on a scripted model as it
+    # does on a real one, and so that a test can read what the agent's model was given.
+    temperature: Optional[float] = None
+    top_p: Optional[float] = None
+    top_k: Optional[int] = None
+    n: Optional[int] = None
+    stop: Any = None
+    stop_sequences: Any = None
+    max_tokens: Optional[int] = None
+    max_completion_tokens: Optional[int] = None
+    max_output_tokens: Optional[int] = None
+    presence_penalty: Optional[float] = None
+    frequency_penalty: Optional[float] = None
+    logit_bias: Any = None
+    seed: Optional[int] = None
+    random_seed: Optional[int] = None
+    logprobs: Any = None
+    top_logprobs: Optional[int] = None
+    prompt_cache_key: Optional[str] = None
+    reasoning_effort: Optional[str] = None
+    thinking: Any = None
+    cache_system_prompt: Any = None
+    timeout: Any = None
+    max_retries: Optional[int] = None
+    response_format: Any = None
 
     def __init__(
         self,
@@ -80,8 +111,15 @@ class ScriptedModel(ChatBase):
         context_window: int = 128_000,
         chunk_size: int = 8,
         usage: Optional[RequestUsage] = None,
+        **settings: Any,
     ):
         super().__init__(model=model, context_window=context_window)
+        known = {f.name for f in fields(self)}
+        unknown = sorted(set(settings) - known)
+        if unknown:
+            raise TypeError(f"ScriptedModel has no setting {unknown}.")
+        for name, value in settings.items():
+            setattr(self, name, value)
         self.chunk_size = chunk_size
         self.usage = usage or RequestUsage(input_tokens=10, output_tokens=5)
         self._script = _Script(turns=list(turns))

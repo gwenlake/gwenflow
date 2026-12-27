@@ -975,6 +975,8 @@ assert "accountant" in model.system_prompts[0]        # the system prompt of eac
 
 `model.requests`, `model.tools_offered` and `model.system_prompts` record each request, in order; `model.remaining` is the number of turns not played yet. A request beyond the end of the script raises `ScriptExhaustedError`. A teammate plays the same script as the agent that delegates to it.
 
+The settings of a real client (`temperature`, `max_tokens`, `reasoning_effort`...) are accepted and kept, and change nothing in what is played: a harness with `model_settings` loads on a scripted model as on a real one. The harness applies them to a copy of the model, so a test reads them on `agent.llm` (`agent.llm.temperature`).
+
 ## Telemetry & Observability
 
 Gwenflow ships with optional, standards-based tracing built on [OpenTelemetry](https://opentelemetry.io/) and the [OpenInference](https://github.com/Arize-ai/openinference) semantic conventions, so traces flow into **any** OTLP-compatible backend (Jaeger, Grafana Tempo, Arize Phoenix, Langfuse, Honeycomb, …).

@@ -467,3 +467,35 @@ def test_an_unknown_instructions_function_is_refused(root):
     _write(root, "harness.yaml", "model: gpt-5-mini\ndynamic_instructions: notes.nowhere\n")
     with pytest.raises(HarnessError, match="dynamic_instructions"):
         Harness.load(root)
+
+
+def test_a_harness_with_model_settings_loads_on_a_scripted_model(root):
+    from gwenflow.testing import ScriptedModel
+
+    _write(
+        root,
+        "harness.yaml",
+        """
+        name: ledger
+        model: gpt-5-mini
+        instructions: You are an accountant.
+        model_settings:
+          temperature: 0
+          max_tokens: 800
+          top_p: 0.9
+        capabilities:
+          - Thinking: {effort: none}
+        """,
+    )
+    model = ScriptedModel(["Done."])
+    agent = Harness.load(root).build_agent(llm=model)
+
+    assert agent.run("go").content == "Done."
+    assert (agent.llm.temperature, agent.llm.max_tokens, agent.llm.top_p) == (0, 800, 0.9)
+    assert agent.llm.reasoning_effort == "none"
+    assert model.requests and model.remaining == 0  # the copy the harness runs on plays the same script
+    assert model.temperature is None  # the model given in code is not changed
+
+    _write(root, "harness.yaml", "model: gpt-5-mini\nmodel_settings: {no_such_setting: 1}\n")
+    with pytest.raises(HarnessError, match="no_such_setting"):
+        Harness.load(root).build_agent(llm=ScriptedModel([]))

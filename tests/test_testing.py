@@ -84,3 +84,11 @@ def test_a_teammate_plays_the_same_script():
     assert "ask_helper" in handoff
     assert lead.run("go").content == "The helper says four."
     assert model.remaining == 0
+
+
+def test_the_settings_of_a_client_are_accepted_and_kept():
+    model = ScriptedModel(["ok"], temperature=0, max_tokens=100)
+    assert (model.temperature, model.max_tokens, model.seed) == (0, 100, None)
+    assert Agent(llm=model).run("go").content == "ok"
+    with pytest.raises(TypeError, match="ScriptedModel has no setting"):
+        ScriptedModel([], no_such_setting=1)
