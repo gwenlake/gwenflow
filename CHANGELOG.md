@@ -8,6 +8,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Model catalog, verified on 2026-12-27. New, with their prices: `claude-opus-5-6`, `claude-sonnet-5-6`,
+  `gpt-6.2-cyber`, `gemini-helium`, `mistral-5-flash`, `mistral-5-nano` (also `mistral-5-0-flash`,
+  `mistral-5-0-nano`).
 - Model catalog, verified on 2026-12-15. New: `gpt-6.3-astra`, `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6.1-terra`,
   `gpt-6-cyber`, `gpt-5.6-cyber`, `gpt-5.3-codex`, `gpt-5.1`, `claude-fable-5-2`, `claude-mythos-5-2`,
   `gemini-4-carbon`, `gemini-4-neon`, `gemini-4-hydrogen`, `gemini-3.7-flash`, `mistral-medium-3-5`,
