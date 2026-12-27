@@ -13,6 +13,7 @@ from gwenflow.exceptions import (
     GwenflowException,
     MaxTurnsExceeded,
     ModelBehaviorError,
+    ModelRetry,
     UserError,
 )
 from gwenflow.flows import AutoFlow, Flow, FlowRunner
@@ -28,7 +29,7 @@ from gwenflow.logger import logger, set_log_level_to_debug
 from gwenflow.retriever import Retriever
 from gwenflow.telemetry import Telemetry
 from gwenflow.tools import BaseTool, Tool, ToolReturn
-from gwenflow.types import Document, Message
+from gwenflow.types import Document, Message, RunContext
 
 if TYPE_CHECKING:
     from gwenflow.llms import ChatAnthropic, ChatGoogle, ChatMistral
@@ -61,6 +62,7 @@ __all__ = [
     "GwenflowException",
     "MaxTurnsExceeded",
     "ModelBehaviorError",
+    "ModelRetry",
     "UserError",
     "ChatGwenlake",
     "ChatOpenAI",
@@ -79,6 +81,7 @@ __all__ = [
     "BaseTool",
     "Tool",
     "ToolReturn",
+    "RunContext",
     "Flow",
     "FlowRunner",
     "AutoFlow",

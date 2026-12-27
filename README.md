@@ -210,7 +210,109 @@ response = agent.run("How did revenue evolve in 2025?")
 sources = [e.tool_metadata for e in response.events if e.event_type == "tool_completed" and e.tool_metadata]
 ```
 
-`response.finish_reason` tells how the run ended: `"stop"`, `"length"` when the final answer was cut by the model's output token limit, `"content_filter"` when the provider's filter stopped it (`content` holds what was produced in both cases; a run whose tool calls are cut twice in a row also ends with `"length"`), `"max_turns"`, `"approval_required"` or `"interrupted"`.
+### Run context and `deps`
+
+A tool often needs something that belongs to the conversation, not to the model: the user's session, a database connection, the client file being worked on. Pass it to the run as `deps`, and a tool receives it by taking a `RunContext` as its first parameter:
+
+```python
+from gwenflow import Agent, RunContext
+
+
+@agent.tool
+def total_accounts(ctx: RunContext[Session], prefixes: list) -> dict:
+    """Total of the accounts that start with the prefixes."""
+    return ctx.deps.total(prefixes)
+
+
+agent.run("What are the sales of the year?", deps=session)
+```
+
+- The context is found by its annotation (`RunContext` or `RunContext[...]`), on the first parameter only. The model never sees that parameter: it is left out of the tool's schema. A tool without it is unchanged, whatever its parameters are called.
+- `deps` is an argument of `run`, `arun`, `run_stream` and `arun_stream`, and it lasts one run: a run that resumes after an approval is given `deps` again. `Tool(function)` and `BaseTool` subclasses (`_run(self, ctx: RunContext[...], ...)`) take the context the same way, and so do the tools of a harness or of a skill's scripts.
+- `ctx` also holds `messages` (the history when the tool is called), `usage` (the run's usage so far), `tool_name`, `tool_call_id`, `run_id` and `retry`, the attempt number of the call: 0 at first, then 1, 2... when the tool raised and is run again (`max_retries`).
+- A teammate (`team`) or a sub-agent (`subagents`) the run delegates to receives the same `deps` object.
+- In a durable run (Temporal), the tool runs in an activity: `deps` must be serializable, `TemporalDurability(deps_factory=...)` can load the object on the worker, and `ctx.messages` and `ctx.usage` are not available. See [docs/durability.md](docs/durability.md#run-context-and-deps).
+
+### Choosing the tools of each turn
+
+`prepare_tools` decides, before every model request, which of the agent's tools the model is offered. It reads the run's `RunContext`, so the list can follow the state of the conversation:
+
+```python
+DOCUMENT_TOOLS = {"read_document", "search_document"}
+
+
+def prepare(ctx: RunContext[Session], tools: list[BaseTool]) -> list[BaseTool]:
+    return tools if ctx.deps.documents else [t for t in tools if t.name not in DOCUMENT_TOOLS]
+
+
+agent = Agent(llm=llm, tools=[...], prepare_tools=prepare)
+```
+
+- It is called with all the agent's tools (MCP tools included) and returns the ones to offer on that turn, in the order it wants. It filters: returning a tool it was not given, or anything but a list, raises an error before the request is sent. An empty list offers no tool.
+- It may be sync or async. An async one needs `arun` or `arun_stream` when an event loop is already running.
+- A call to a tool that was not offered on the turn is answered with the message of a tool that does not exist, and the run continues; such a call is never submitted for approval. A call approved by the user runs when the run resumes, whatever `prepare_tools` says by then.
+- The context budget counts the tools actually offered. With a `response_model`, the `final_result` tool stays on offer.
+- Teammates and sub-agents have their own configuration: `prepare_tools` applies to the agent it is set on.
+- In a durable run it is called in workflow code: it must be deterministic and do no I/O (see [docs/durability.md](docs/durability.md#run-context-and-deps)).
+
+### Checking the final answer
+
+An output validator checks the final answer before the caller receives it. It returns the answer, rewritten or not, or raises `ModelRetry` with what the model must correct:
+
+```python
+from gwenflow import ModelRetry
+
+
+@agent.output_validator
+def cite_figures(ctx: RunContext[Session], text: str) -> str:
+    problems = check(text, ctx.deps)
+    if problems:
+        raise ModelRetry("Correct the answer:\n" + "\n".join(problems))
+    return substitute(text, ctx.deps)          # may rewrite the answer
+
+
+agent = Agent(llm=llm, output_validators=[cite_figures], output_retries=2)
+```
+
+- A validator runs on the final answer only, never on a turn that calls tools. It receives the text, or the parsed object when the agent has a `response_model`, and what it returns replaces the answer. Several validators run in order, each on the result of the previous one. A validator takes the `RunContext` or not (`def check(text)`), and may be sync or async.
+- `ModelRetry(message)` refuses the answer: the model reads the message and answers again, and may call tools while it corrects. `ctx.retry` is the number of corrections already asked for. A correction is a turn like any other: it counts in `usage` and against `max_turns`.
+- After `output_retries` corrections (default 1), a refused answer ends the run with `finish_reason == "output_invalid"` and no content. `on_output_invalid(ctx, last_text) -> str` supplies the text to return instead. With a `response_model`, an answer that never matches the schema is refused the same way.
+- **Streaming is buffered.** In `run_stream` and `arun_stream`, an agent with validators holds the text of an answer until it passes, then emits it in one event: no part of a refused answer is emitted. Tool events and reasoning still stream live, and an agent without validators streams as before.
+- The conversation history keeps what the caller was given: the rewritten text, or the text of `on_output_invalid`.
+- In a durable run (Temporal) the validators run in an activity: see [docs/durability.md](docs/durability.md#run-context-and-deps).
+
+A tool can raise `ModelRetry` too: the message is the result of the tool call, without the wrapper of an error, and the tool is not run again in place. `ctx.retry` then counts the calls sent back since the tool last succeeded in the run.
+
+`response.finish_reason` tells how the run ended: `"output_invalid"` when the output validators refused the final answer, `"stop"`, `"length"` when the final answer was cut by the model's output token limit, `"content_filter"` when the provider's filter stopped it (`content` holds what was produced in both cases; a run whose tool calls are cut twice in a row also ends with `"length"`), `"max_turns"`, `"approval_required"` or `"interrupted"`.
+
+### Tool schemas that follow the annotations
+
+The schema of a tool is built from the annotations of its function. By default only the bare types `str`, `int`, `float`, `bool`, `list` and `dict` are told to the model: every other annotation is sent as `"string"`. `strict_schema=True` makes the schema follow the annotations:
+
+```python
+def total(prefixes: List[str], year: Optional[int] = None, mode: Literal["debit", "credit"] = "debit"): ...
+
+# by default
+{"prefixes": {"type": "string"}, "year": {"type": "string"}, "mode": {"type": "string"}}
+
+# Tool(total, strict_schema=True)
+{"prefixes": {"type": "array", "items": {"type": "string"}},
+ "year": {"type": "integer"},
+ "mode": {"type": "string", "enum": ["debit", "credit"]}}
+```
+
+| Annotation | With `strict_schema=True` |
+|---|---|
+| `List[X]`, `list[X]`, `Sequence[X]`, `Set[X]`, `Tuple[X, ...]` | an array of X |
+| `Dict[str, X]` | an object whose values are X |
+| `Optional[X]`, `X \| None` | X; not required when the default is `None` |
+| `Literal[...]`, an `Enum` | an `enum` of the values, with their type |
+| a pydantic model, a dataclass | its JSON schema |
+| a union of several types, no annotation, anything else | `"string"`, as by default |
+
+- **Where to set it.** `Tool(function, strict_schema=True)`, `MyTool(strict_schema=True)` for a `BaseTool` subclass, `@agent.tool(strict_schema=True)`. `Agent(strict_tool_schemas=True)` is the default of `@agent.tool` on that agent; it does not rebuild the tools the agent is given. In a harness or a skill's scripts, list the tools yourself: `tools = [Tool(total, strict_schema=True)]`. MCP tools bring their own schema.
+- **What the function receives.** The arguments the model sent, parsed from JSON and passed as they are, in both modes: nothing is converted. With a strict schema an array arrives as a `list` and an integer as an `int`; an `Enum` parameter receives the value (`"credit"`), a model or a dataclass parameter a `dict`.
+- **The default is unchanged in this release and becomes `True` in the next minor version.** A tool written for the default parses text by hand (`"70, 706"`, `int(year)`); with a strict schema it would receive `["70", "706"]` and `2025`. To prepare, search your project for tools whose parameters are annotated with anything other than a bare type, then either adapt the function and set `strict_schema=True`, or keep its behaviour by setting `strict_schema=False` explicitly.
 
 ## Agents with Built-in Tools
 
@@ -461,8 +563,10 @@ my_harness/
 ├── output_schema.json        # or `output_schema` in harness.yaml
 ├── skills/<name>/SKILL.md
 ├── subagents/<name>/AGENT.md # team members: frontmatter = definition, body = instructions
-└── tools/*.py                # a module-level `tools` list, else every public function
-                              # with a docstring and type annotations
+├── tools/*.py                # a module-level `tools` list, else every public function
+│                             # with a docstring and type annotations
+└── functions/*.py            # the functions named by `prepare_tools`, `output_validators`
+                              # and `on_output_invalid`; never offered to the model
 ```
 
 ```yaml
@@ -487,6 +591,11 @@ capabilities:
 long_term_memory:                  # the memory the agent writes itself, across conversations
   path: .memories/{{ user_id }}
   always: [/memories/user/MEMORY.md]
+prepare_tools: gating.prepare      # functions/gating.py: the tools offered on each turn
+output_validators:                 # functions/figures.py: checks on the final answer, in order
+  - figures.cite_figures
+output_retries: 2                  # corrections the validators may ask for (default 1)
+on_output_invalid: figures.fallback   # the text returned when the answer is refused to the end
 metadata: {}                       # free keys for your application
 ```
 
@@ -501,7 +610,25 @@ harness = Harness.load("my_harness")                        # read once,
 agent = harness.build_agent(variables={"user_id": "u42"})   # one agent per run
 ```
 
-`{{ name }}` in the prompt is replaced by `variables` (`date` and `datetime` are always defined); with `templating: jinja` in `harness.yaml` (extra `gwenflow[harness]`), the prompt parts and the subagents' instructions are Jinja templates, which also see `skills`, the names of the skills the agent is built with (`{% if 'quote' in skills %}`). `build_agent(only_skills=[...])` keeps the harness skills of these names, for the features of a user or a tenant; `- Skills: {script_tools: false}` leaves the tools of the skills' `scripts/` to the application, which passes them to `build_agent(tools=...)`. The model runs on a copy of the `llm` given in code (key, base URL, headers), else on `ChatGwenlake`. What the code passes wins over the files; `tools`, `skills`, `team` and `mcp_servers` are added to the harness ones. `knowledge` holds fixed facts written by the authors; `long_term_memory` is what the agent writes itself (call `await agent.memory.aload()` before a run and `aflush()` after). Unknown keys and unknown capabilities are refused. `gwenflow harness check <path>` loads a harness and lists what it holds; a flow runs one with `harness: <path>` in a `gwenflow.Agent` node.
+`{{ name }}` in the prompt is replaced by `variables` (`date` and `datetime` are always defined); with `templating: jinja` in `harness.yaml` (extra `gwenflow[harness]`), the prompt parts and the subagents' instructions are Jinja templates, which also see `skills`, the names of the skills the agent is built with (`{% if 'quote' in skills %}`). `build_agent(only_skills=[...])` keeps the harness skills of these names, for the features of a user or a tenant; `- Skills: {script_tools: false}` leaves the tools of the skills' `scripts/` to the application, which passes them to `build_agent(tools=...)`. The model runs on a copy of the `llm` given in code (key, base URL, headers), else on `ChatGwenlake`. What the code passes wins over the files; `tools`, `skills`, `team` and `mcp_servers` are added to the harness ones. `knowledge` holds fixed facts written by the authors; `long_term_memory` is what the agent writes itself (call `await agent.memory.aload()` before a run and `aflush()` after). Unknown keys and unknown capabilities are refused.
+
+The controls of a run ([`prepare_tools`](#choosing-the-tools-of-each-turn), [output validators](#checking-the-final-answer)) are plain functions in `functions/*.py`, written as for an `Agent` built in code. A definition names one `file.function` (`function` alone when one file only defines it); a name that matches no function is refused when the harness is loaded. The frontmatter of a subagent's `AGENT.md` takes the same four keys. `build_agent(output_validators=[...])` adds validators after those of the harness; `prepare_tools`, `output_retries` and `on_output_invalid` passed in code replace the harness ones. An agent file has no `functions/` folder: pass the functions to `build_agent`. The functions read the state of the run in `ctx.deps`, so pass `deps` to the run:
+
+```python
+# functions/gating.py
+from gwenflow import RunContext
+
+
+def prepare(ctx: RunContext[Session], tools: list) -> list:
+    return tools if ctx.deps.documents else [t for t in tools if t.name != "read_document"]
+```
+
+```python
+agent = Agent.from_harness("my_harness")
+response = agent.run("What is the result?", deps=session)
+```
+
+`gwenflow harness check <path>` loads a harness and lists what it holds; a flow runs one with `harness: <path>` in a `gwenflow.Agent` node.
 
 ## Multi-Agent Orchestration
 

@@ -8,6 +8,54 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `RunContext` and `deps`: `agent.run(..., deps=session)` (also `arun`, `run_stream`, `arun_stream`)
+  gives a run an object of the application, and a tool receives it by taking a `RunContext` as its
+  first parameter (`def total(ctx: RunContext[Session], prefixes: list)`). The context is found by
+  the annotation, never by the parameter's name, and the parameter is left out of the schema the
+  model reads. It holds `deps`, `messages`, `usage`, `tool_name`, `tool_call_id`, `run_id` and
+  `retry` (the attempt number of the call). Function tools, `BaseTool` subclasses, harness tools
+  and skill script tools can take it; a teammate or a sub-agent receives the same `deps`. Nothing
+  changes for an agent that passes no `deps` and for a tool that takes no context.
+- Tool schemas that follow the annotations, opt-in: `Tool(function, strict_schema=True)`,
+  `BaseTool` subclasses (`MyTool(strict_schema=True)`), `@agent.tool(strict_schema=True)`, and
+  `Agent(strict_tool_schemas=True)` as the default of `@agent.tool`. Also
+  `function_to_json_schema(..., strict=True)`. `List[X]` and the other sequences become arrays of
+  X, `Dict[str, X]` an object, `Optional[X]` X, `Literal` and `Enum` an `enum`, a pydantic model
+  or a dataclass its JSON schema. Arguments are passed as the model sent them, without
+  conversion. **The default is unchanged in this release** (everything but the bare types is sent
+  as `"string"`) **and becomes `True` in the next minor version**: see "Tool schemas that follow
+  the annotations" in the README for the migration check.
+- Harness: `prepare_tools`, `output_validators`, `output_retries` and `on_output_invalid` in
+  `harness.yaml` and in the frontmatter of a subagent's `AGENT.md`. They name functions of the new
+  `functions/*.py` folder of a harness (`file.function`), which are never offered to the model; a
+  name that matches no function is refused when the harness is loaded. `Harness.functions` holds
+  them, and `gwenflow harness check` lists the controls. A harness without these keys is unchanged.
+- Output validators: `Agent(output_validators=[...], output_retries=1, on_output_invalid=...)` and
+  `@agent.output_validator`. A validator receives the final answer (the text, or the parsed object
+  with a `response_model`) and returns it, rewritten or not; raising `ModelRetry(message)` sends
+  the message to the model, which answers again. After `output_retries` corrections the run ends
+  with the new `finish_reason` `"output_invalid"`, with the text of `on_output_invalid` if given.
+  In `run_stream` and `arun_stream` an agent with validators holds the text of an answer until it
+  passes: no part of a refused answer is emitted. In a Temporal workflow the validators run in
+  an activity (`validate_output`), with the `deps` built by `deps_factory`. An agent without
+  validators is unchanged.
+- `ModelRetry` raised by a tool: its message is the result of the tool call, the tool is not run
+  again in place, and `ctx.retry` counts the calls sent back since the tool last succeeded. Works
+  in a durable run.
+- `Agent(prepare_tools=...)`: a function `(ctx: RunContext, tools) -> tools`, sync or async, called
+  before every model request, that returns the tools to offer on that turn (a subset of the
+  agent's tools, in the order it wants). A call to a tool that was not offered is answered like a
+  call to a tool that does not exist, and is never submitted for approval. The context budget
+  counts the tools offered. In a durable run it is called in the workflow. An agent without
+  `prepare_tools` sends the same requests as before.
+- `RunContext` in a durable run (Temporal): a tool that takes a context receives it in its
+  activity. `deps` must be serializable by the workflow's data converter and is refused when the
+  run starts otherwise (`DepsNotSerializable`); `TemporalDurability(deps_factory=...)`, sync or
+  async, builds the tool's `ctx.deps` on the worker from the value the workflow carries.
+  `ctx.retry` follows the attempts of the activity. `ctx.messages` and `ctx.usage` do not cross
+  the activity boundary: reading them raises `RunContextFieldUnavailable`.
+  `AgentWorkflow.run_agent(..., deps=...)` keeps `deps` across an approval wait. A tool without a
+  context sends the same activity request as before, so running workflows replay unchanged.
 - Model catalog, verified on 2026-12-15. New: `gpt-6.3-astra`, `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6.1-terra`,
   `gpt-6-cyber`, `gpt-5.6-cyber`, `gpt-5.3-codex`, `gpt-5.1`, `claude-fable-5-2`, `claude-mythos-5-2`,
   `gemini-4-carbon`, `gemini-4-neon`, `gemini-4-hydrogen`, `gemini-3.7-flash`, `mistral-medium-3-5`,

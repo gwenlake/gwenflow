@@ -1,6 +1,7 @@
 import asyncio
 import contextvars
 import copy
+import inspect
 import json
 import math
 import queue
@@ -39,6 +40,7 @@ from gwenflow.agents.subagents import (
     spawn_agent_description,
     spawn_agent_parameters,
 )
+from gwenflow.exceptions import ModelRetry
 from gwenflow.llms import ChatBase, ChatOpenAI
 from gwenflow.llms.base import CONTEXT_SAFETY_RATIO, FINISH_CONTENT_FILTER, FINISH_LENGTH
 from gwenflow.logger import logger
@@ -58,6 +60,7 @@ from gwenflow.telemetry._semconv import (
     SUBAGENT_TOOLS,
 )
 from gwenflow.tools import BaseTool, MCPServer, Tool, ToolReturn
+from gwenflow.tools.tool import bind_run_context
 from gwenflow.types import (
     AgentEventCompleted,
     AgentEventContent,
@@ -76,6 +79,7 @@ from gwenflow.types import (
     Message,
     ModelResponse,
     RequestUsage,
+    RunContext,
     TextContent,
     ToolApprovalRequest,
     ToolCall,
@@ -83,6 +87,7 @@ from gwenflow.types import (
     ToolResponse,
 )
 from gwenflow.types.response import TOOL_METADATA_KEY
+from gwenflow.types.run_context import context_parameter
 from gwenflow.utils import extract_json_str
 from gwenflow.utils.durable import in_sandbox, in_workflow, new_id
 from gwenflow.utils.tokens import keep_tokens_from_text
@@ -176,6 +181,9 @@ class FinalResultTool(BaseTool):
 
 
 MAX_VALIDATION_RETRIES = 3
+
+FINISH_OUTPUT_INVALID = "output_invalid"
+"""`finish_reason` of a run whose final answer the output validators refused to the end."""
 """How many times an invalid structured (`response_model`) answer is sent
 back to the model for correction before giving up (parsed=None, raw
 content kept)."""
@@ -254,6 +262,19 @@ True runs the call, False or a `ToolDenied` (with the reason the model reads)
 refuses it. Only an explicit True approves."""
 
 
+@dataclass
+class _OutputVerdict:
+    """What the output validators decided about a final answer."""
+
+    content: Optional[str] = None
+    """The text of the answer: validated, or the text given in place of a refused answer."""
+    parsed: Any = None
+    correction: Optional[str] = None
+    """Sent back to the model, which answers again."""
+    refused: bool = False
+    """No correction is left: the run ends without a valid answer."""
+
+
 class _SubagentPausedError(Exception):
     pass
 
@@ -296,8 +317,21 @@ class Agent:
     tools: List[BaseTool] = field(default_factory=list)
     """A list of tools that the agent can use."""
 
+    prepare_tools: Optional[Callable[[RunContext, List[BaseTool]], Any]] = field(default=None, kw_only=True)
+    """Chooses the tools offered to the model on each turn: `prepare_tools(ctx, tools) -> tools`.
+
+    Called before every model request with the run's `RunContext` and all the agent's
+    tools; returns the ones to offer on that turn, a subset of those it was given (an
+    empty list offers none). Sync or async. A call to a tool that was not offered is
+    answered as a call to a tool that does not exist."""
+
     mcp_servers: List[MCPServer] = field(default_factory=list)
     """A list of MCP servers that the agent can use."""
+
+    strict_tool_schemas: bool = field(default=False, kw_only=True)
+    """The default `strict_schema` of the tools this agent wraps itself, with `@agent.tool`.
+    A tool built elsewhere (`Tool(function)`, a `BaseTool`, the tools of a skill or of a
+    harness) carries its own setting."""
 
     tool_choice: Literal["auto", "required", "none"] | str | None = None
     """The tool choice to use when calling the model."""
@@ -419,6 +453,31 @@ class Agent:
 
     _subagent_run_id: Optional[str] = field(default=None, init=False, repr=False)
 
+    _run_context: Optional[RunContext] = field(default=None, init=False, repr=False)
+    """What the current run shares with its tools (`deps`, usage, run id), from its start to its end."""
+
+    output_validators: List[Callable[..., Any]] = field(default_factory=list, kw_only=True)
+    """Checks on the final answer: `validator(ctx, output) -> output` (or `validator(output)`).
+
+    Each one receives the answer (the text, or the parsed object with a `response_model`)
+    and returns it, rewritten or not. Raising `ModelRetry(message)` refuses the answer and
+    sends the message to the model, which answers again. Sync or async. Never run on a turn
+    that calls tools. Add one with `@agent.output_validator`."""
+
+    output_retries: int = field(default=1, kw_only=True)
+    """How many corrections the output validators may ask for in a run. When the answer is
+    still refused after them, the run ends with `finish_reason == "output_invalid"`."""
+
+    on_output_invalid: Optional[Callable[[RunContext, Optional[str]], Any]] = field(default=None, kw_only=True)
+    """`on_output_invalid(ctx, last_text) -> str`: the text returned to the user when the
+    answer is refused to the end. Without it the response has no content."""
+
+    _tool_retries: Dict[str, int] = field(default_factory=dict, init=False, repr=False)
+    """Per tool name, the calls that ended with `ModelRetry` since the tool last succeeded in this run."""
+
+    _offered_tools: Optional[set] = field(default=None, init=False, repr=False)
+    """Names of the tools `prepare_tools` offered on the current turn; None when every tool is on offer."""
+
     durability: Optional[Any] = None
     """Durable execution backend, e.g. `TemporalDurability()`. None: plain in-process runs.
     Last field on purpose: existing positional arguments keep their meaning."""
@@ -515,7 +574,7 @@ class Agent:
                     task: The full task or question to delegate to the teammate.
                 """
                 worker = member.clone()
-                response = worker.run(task)
+                response = worker.run(task, **self._deps_argument(self._run_deps()))
                 self._record_delegation_usage(worker, response)
                 return self._delegation_result("handoff", member.name or "agent", response)
 
@@ -560,6 +619,12 @@ class Agent:
                 message=f"{agent_name} was stopped by the {cause}", error_type=f"delegation_{response.finish_reason}"
             )
             return f"[{kind} failed] The '{agent_name}' agent was stopped by the {cause} without a final answer."
+        if response.finish_reason == FINISH_OUTPUT_INVALID and not response.content:
+            tracer.mark_error(
+                message=f"{agent_name}'s answer was refused by its output validators",
+                error_type="delegation_output_invalid",
+            )
+            return f"[{kind} failed] The '{agent_name}' agent's answer was refused by its output validation."
         if isinstance(response.parsed, BaseModel):
             return response.parsed.model_dump_json()
         if isinstance(response.parsed, (dict, list)):
@@ -677,11 +742,13 @@ class Agent:
         call_id: Optional[str],
         elapsed: float,
     ) -> tuple[Optional[AgentResponse], float]:
+        deps = self._deps_argument(self._run_deps())
+
         def execute() -> AgentResponse:
             if not self._stream_subagent_events:
-                return worker.run(prompt, approvals=approvals)
+                return worker.run(prompt, approvals=approvals, **deps)
             response = None
-            for item in worker.run_stream(prompt, approvals=approvals):
+            for item in worker.run_stream(prompt, approvals=approvals, **deps):
                 if isinstance(item, AgentResponse):
                     response = item
                 elif not worker._stop_requested.is_set():
@@ -912,6 +979,101 @@ class Agent:
         agent_response.usage.add(drained)
         agent_response.delegation_usage.add(drained)
 
+    def _open_run_context(self, agent_response: AgentResponse) -> None:
+        """Complete the context the entry point opened with the run's `deps`."""
+        self._offered_tools = None  # the calls a run resumes were offered by the run that paused
+        self._tool_retries = {}
+        self._run_context = RunContext(deps=self._run_deps(), usage=agent_response.usage, run_id=agent_response.run_id)
+
+    @staticmethod
+    def _deps_argument(deps: Any) -> Dict[str, Any]:
+        """`deps` as a keyword argument of another agent's run, left out when the run has none."""
+        return {} if deps is None else {"deps": deps}
+
+    def _run_deps(self) -> Any:
+        """The `deps` of the current run, which a teammate or a sub-agent it starts receives too."""
+        return self._run_context.deps if self._run_context is not None else None
+
+    def _tool_context(self, tool_call: ToolCall) -> RunContext:
+        """The context of one tool call: the run's, with the history as it is now."""
+        context = self._run_context or RunContext()
+        return replace(
+            context,
+            messages=list(self.history.messages),
+            tool_name=tool_call.name,
+            tool_call_id=tool_call.id,
+            retry=self._tool_retries.get(tool_call.name, 0),
+        )
+
+    def _turn_tools(self, offered: Any, catalog: List[BaseTool]) -> None:
+        """Put on the wire the tools `prepare_tools` returned for this turn."""
+        if isinstance(offered, BaseTool) or not isinstance(offered, (list, tuple)):
+            raise TypeError(
+                "`prepare_tools` must return the list of the tools to offer (an empty list offers none), "
+                f"got {type(offered).__name__}."
+            )
+        given = {id(tool) for tool in catalog}
+        foreign = [getattr(tool, "name", repr(tool)) for tool in offered if id(tool) not in given]
+        if foreign:
+            raise ValueError(
+                f"`prepare_tools` returned tools it was not given: {foreign}. "
+                "It can only filter or reorder the agent's tools."
+            )
+        tools = list({id(tool): tool for tool in offered}.values())
+        self._offered_tools = {tool.name for tool in tools}
+        if catalog and self.response_model is not None:
+            # As in `_llm_tools`, and also when no tool is offered: the turn is
+            # configured for an agent that has tools (see `_configure_llm_for_turn`).
+            tools.append(self._final_result_tool())
+        self.llm.tools = tools or None
+        self.history.reserved_tokens = self._tools_token_count()
+
+    def _turn_context(self) -> RunContext:
+        """The context of the run before a model request, with the history as it is now."""
+        return replace(self._run_context or RunContext(), messages=list(self.history.messages))
+
+    def _offer_tools(self) -> None:
+        """Ask `prepare_tools` which tools this turn offers. Nothing changes without it."""
+        if self.prepare_tools is None:
+            return
+        catalog = self.get_all_tools()
+        offered = self.prepare_tools(self._turn_context(), list(catalog))
+        if inspect.isawaitable(offered):
+            if _in_event_loop():
+                if inspect.iscoroutine(offered):
+                    offered.close()
+                raise RuntimeError(
+                    "An event loop is running: an agent with an async `prepare_tools` runs with "
+                    "`await agent.arun(...)` or `agent.arun_stream(...)`."
+                )
+
+            async def resolve(awaitable: Any = offered) -> Any:
+                return await awaitable
+
+            offered = asyncio.run(resolve())
+        self._turn_tools(offered, catalog)
+
+    async def _aoffer_tools(self) -> None:
+        """Async twin of `_offer_tools`: an async `prepare_tools` is awaited on the caller's loop."""
+        if self.prepare_tools is None:
+            return
+        catalog = await self.aget_all_tools()
+        offered = self.prepare_tools(self._turn_context(), list(catalog))
+        if inspect.isawaitable(offered):
+            offered = await offered
+        self._turn_tools(offered, catalog)
+
+    def _hidden(self, tool_name: str) -> bool:
+        """Whether `prepare_tools` left this tool out of the current turn."""
+        return self._offered_tools is not None and tool_name not in self._offered_tools
+
+    def _close_run(self, llm_tools: Any) -> None:
+        """Leave the agent as the run found it: no run context, every tool on offer."""
+        self._run_context = None
+        if self.prepare_tools is not None:
+            self.llm.tools = llm_tools
+        self._offered_tools = None
+
     def _finish_run(self, agent_response: AgentResponse, finish_reason: str) -> None:
         agent_response.finish_reason = finish_reason
         drain = getattr(self.history, "drain_usage", None)
@@ -934,14 +1096,18 @@ class Agent:
             self._pending_delegation_usage = AgentUsage()
         return drained
 
-    def tool(self, func: Optional[Callable] = None, *, requires_approval: bool = False) -> Callable:
+    def tool(
+        self, func: Optional[Callable] = None, *, requires_approval: bool = False, strict_schema: Optional[bool] = None
+    ) -> Callable:
         """Decorator that registers a function as a tool on this agent instance.
 
         Use it bare (`@agent.tool`) or with options (`@agent.tool(requires_approval=True)`).
+        `strict_schema` is the one of `Tool`; left out, it is the agent's `strict_tool_schemas`.
         """
+        strict = self.strict_tool_schemas if strict_schema is None else strict_schema
 
         def register(func: Callable) -> Callable:
-            self.tools = list(self.tools) + [Tool(func, requires_approval=requires_approval)]
+            self.tools = list(self.tools) + [Tool(func, requires_approval=requires_approval, strict_schema=strict)]
             self.llm.tools = self._llm_tools(self.tools)
             self.llm.tool_choice = self.tool_choice
             return func
@@ -949,6 +1115,141 @@ class Agent:
         if func is None:
             return register
         return register(func)
+
+    def output_validator(self, func: Callable[..., Any]) -> Callable[..., Any]:
+        """Decorator that registers a check on the final answer (see `output_validators`)."""
+        self.output_validators = list(self.output_validators) + [func]
+        return func
+
+    @staticmethod
+    def _output_call(function: Callable[..., Any], context: RunContext, output: Any) -> Any:
+        """Call a validator or `on_output_invalid`, with the context when it takes one.
+
+        It takes one when its first parameter is annotated `RunContext`, or when it
+        has two parameters (`lambda ctx, text: ...`).
+        """
+        takes_context = context_parameter(function) is not None
+        if not takes_context:
+            try:
+                parameters = inspect.signature(function).parameters.values()
+            except (TypeError, ValueError):
+                parameters = []
+            positional = (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            takes_context = len([p for p in parameters if p.kind in positional and p.default is p.empty]) >= 2
+        return function(context, output) if takes_context else function(output)
+
+    @staticmethod
+    def _resolve_sync(value: Any, what: str) -> Any:
+        """The result of an output hook in a synchronous run."""
+        if not inspect.isawaitable(value):
+            return value
+        if _in_event_loop():
+            if inspect.iscoroutine(value):
+                value.close()
+            raise RuntimeError(
+                f"An event loop is running: an agent with an async {what} runs with "
+                "`await agent.arun(...)` or `agent.arun_stream(...)`."
+            )
+
+        async def resolve() -> Any:
+            return await value
+
+        return asyncio.run(resolve())
+
+    def _output_checks(
+        self, content: Optional[str], parsed: Any, valid: bool, retries_used: int, context: Optional[RunContext] = None
+    ):
+        """The steps of judging a final answer, shared by the sync and async paths.
+
+        A generator: it yields each call whose result may have to be awaited,
+        is sent the result back, and returns the `_OutputVerdict`. `context`
+        is given when the answer is judged away from the run (in an activity).
+        """
+        context = replace(context or self._turn_context(), retry=retries_used)
+        structured = self.response_model is not None
+        correction = None
+        if not valid:
+            # The answer still does not match `response_model`: nothing to give the validators.
+            correction = "The answer does not match the expected schema."
+            retries_used = self.output_retries  # the schema retries are already spent
+        else:
+            output = parsed if structured else content
+            try:
+                for validator in self.output_validators:
+                    output = yield (self._output_call, validator, context, output)
+            except ModelRetry as retry:
+                correction = retry.message
+        if correction is None:
+            if structured:
+                if output is not parsed:
+                    content = self._structured_text(output)
+                return _OutputVerdict(content=content, parsed=output)
+            if output is not None and not isinstance(output, str):
+                raise TypeError(f"An output validator of a text answer must return text, got {type(output).__name__}.")
+            return _OutputVerdict(content=output, parsed=output)
+        if retries_used < self.output_retries:
+            return _OutputVerdict(correction=correction)
+        logger.warning(f"Final answer refused by the output validators after {retries_used} correction(s).")
+        fallback = None
+        if self.on_output_invalid is not None:
+            fallback = yield (self._output_call, self.on_output_invalid, context, content)
+        return _OutputVerdict(content=fallback, refused=True)
+
+    @staticmethod
+    def _structured_text(output: Any) -> Optional[str]:
+        if isinstance(output, BaseModel):
+            return output.model_dump_json()
+        return None if output is None else json.dumps(output, ensure_ascii=False, default=str)
+
+    def _judge_output(
+        self, content: Optional[str], parsed: Any, valid: bool, retries_used: int, context: Optional[RunContext] = None
+    ) -> _OutputVerdict:
+        """Run the output validators on a final answer (synchronous runs)."""
+        steps = self._output_checks(content, parsed, valid, retries_used, context)
+        try:
+            call = next(steps)
+            while True:
+                function, *args = call
+                try:
+                    result = self._resolve_sync(function(*args), "output validator")
+                except ModelRetry as retry:
+                    call = steps.throw(retry)
+                else:
+                    call = steps.send(result)
+        except StopIteration as done:
+            return done.value
+
+    async def _ajudge_output(
+        self, content: Optional[str], parsed: Any, valid: bool, retries_used: int
+    ) -> _OutputVerdict:
+        """Async twin of `_judge_output`: async validators are awaited on the caller's loop."""
+        if in_workflow() and self.durability is not None:
+            # Validators read the state of the conversation, often from a store: they run
+            # in an activity, never in workflow code, which is replayed and cannot do I/O.
+            return _OutputVerdict(
+                **await self.durability.judge_output(self, content, parsed, valid, retries_used, self._turn_context())
+            )
+        steps = self._output_checks(content, parsed, valid, retries_used)
+        try:
+            call = next(steps)
+            while True:
+                function, *args = call
+                try:
+                    result = function(*args)
+                    if inspect.isawaitable(result):
+                        result = await result
+                except ModelRetry as retry:
+                    call = steps.throw(retry)
+                else:
+                    call = steps.send(result)
+        except StopIteration as done:
+            return done.value
+
+    def _content_event(self, agent_response: AgentResponse, content: str) -> AgentEventContent:
+        """Record text that was held back while the output validators had not judged it."""
+        event = AgentEventContent(agent_id=self.id, run_id=agent_response.run_id, content=content)
+        agent_response.events.append(event)
+        return event
 
     def _format_context(self, context: Optional[Union[str, Dict[str, str]]]) -> str:
         text = ""
@@ -1534,8 +1835,14 @@ class Agent:
         token = _CURRENT_TOOL_CALL_ID.set(tool_call.id)
         try:
             yield response
+            self._tool_retries.pop(tool_call.name, None)
         except _SubagentPausedError:
             pass
+        except ModelRetry as retry:
+            # The tool sends the model back to work: its message is the result of the call.
+            logger.info(f"[Tool Call] '{tool_call.name}' asks the model to retry: {retry.message}")
+            self._tool_retries[tool_call.name] = self._tool_retries.get(tool_call.name, 0) + 1
+            response.content = retry.message
         except Exception as e:
             if in_workflow() and not isinstance(e, ActivityError):
                 raise  # a bug in workflow code must fail the task, not be shown to the model
@@ -1562,7 +1869,8 @@ class Agent:
             tracer.mark_error(message=tool_execution.content, error_type="invalid_final_result")
             return None
 
-        if tool_call.name not in tool_map.keys():
+        if tool_call.name not in tool_map.keys() or self._hidden(tool_call.name):
+            # A tool `prepare_tools` did not offer on this turn is, for the model, a tool that does not exist.
             logger.error(f"Tool {tool_call.name} does not exist")
             tracer.mark_error(message=f"Tool {tool_call.name} does not exist", error_type="unknown_tool")
             tool_execution.content = f"Tool {tool_call.name} does not exist"
@@ -1601,7 +1909,9 @@ class Agent:
         with self._tool_execution(tool_call) as response:
             tool = self._resolve_tool_call(tool_call, response, tools)
             if tool is not None:
-                self._set_tool_result(response, tool, tool.run(**response.tool_args))
+                with bind_run_context(self._tool_context(tool_call) if tool.takes_context else None):
+                    result = tool.run(**response.tool_args)
+                self._set_tool_result(response, tool, result)
         return response.to_message() if response.content is not None else None
 
     @tracer.tool(name="Tool Call")
@@ -1611,7 +1921,9 @@ class Agent:
         with self._tool_execution(tool_call) as response:
             tool = self._resolve_tool_call(tool_call, response, tools)
             if tool is not None:
-                self._set_tool_result(response, tool, await tool.arun(**response.tool_args))
+                with bind_run_context(self._tool_context(tool_call) if tool.takes_context else None):
+                    result = await tool.arun(**response.tool_args)
+                self._set_tool_result(response, tool, result)
         return response.to_message() if response.content is not None else None
 
     def execute_tool_calls(self, tool_calls: List[ToolCall]) -> List[Message]:
@@ -1673,7 +1985,7 @@ class Agent:
 
     def _split_tool_calls(self, tool_calls: List[ToolCall]) -> tuple[List[ToolCall], List[ToolCall]]:
         """Separate the tool calls to run now from those that wait for the user's approval."""
-        gated = {tool.name for tool in self.get_all_tools() if tool.requires_approval}
+        gated = {tool.name for tool in self.get_all_tools() if tool.requires_approval and not self._hidden(tool.name)}
         return [t for t in tool_calls if t.name not in gated], [t for t in tool_calls if t.name in gated]
 
     def _settle_cut_short_calls(
@@ -1902,7 +2214,17 @@ class Agent:
     def _can_continue(self, agent_response: AgentResponse) -> bool:
         return not agent_response.pending_approvals and not self._stop_requested.is_set()
 
-    def _end_reason(self, completed: bool, paused: bool, cut_short: Optional[str] = None, cut_off: bool = False) -> str:
+    def _end_reason(
+        self,
+        completed: bool,
+        paused: bool,
+        cut_short: Optional[str] = None,
+        cut_off: bool = False,
+        refused: bool = False,
+    ) -> str:
+        if refused:
+            # The output validators refused the final answer and no correction is left.
+            return FINISH_OUTPUT_INVALID
         if completed:
             # The final answer was cut by the output token limit or the content filter.
             return cut_short or "stop"
@@ -1995,6 +2317,7 @@ class Agent:
         input: Union[str, List[Message], List[Dict[str, str]], None] = None,
         context: Optional[Union[str, Dict[str, str]]] = None,
         approvals: Optional[ToolApprovals] = None,
+        deps: Any = None,
     ) -> AgentResponse:
         if in_workflow():
             raise RuntimeError(
@@ -2003,8 +2326,13 @@ class Agent:
         messages, task = self._run_input(input)
         tools = self.get_all_tools() if self.mcp_servers else None
         scope = self._run_tool_scope(tools)
-        with scope():
-            return self._run(messages, task, context, approvals)
+        llm_tools = self.llm.tools
+        self._run_context = RunContext(deps=deps)
+        try:
+            with scope():
+                return self._run(messages, task, context, approvals)
+        finally:
+            self._close_run(llm_tools)
 
     def _run(
         self,
@@ -2024,6 +2352,7 @@ class Agent:
 
         # history
         self._prepare_history(task=task, context=context)
+        self._open_run_context(agent_response)
         self._open_subagent_events(agent_response, stream=False)
         if messages:
             self._pin_task(messages)
@@ -2049,6 +2378,8 @@ class Agent:
 
         num_turns_available = self.max_turns
         validation_retries_left = MAX_VALIDATION_RETRIES
+        output_retries_used = 0
+        refused = False
         force_structured = False
         completed = False
         response = None
@@ -2059,6 +2390,7 @@ class Agent:
         while num_turns_available > 0 and self._can_continue(agent_response):
             num_turns_available -= 1
             self._configure_llm_for_turn(structured=force_structured)
+            self._offer_tools()
             self._before_request(num_turns_available)
 
             # format messages
@@ -2089,7 +2421,7 @@ class Agent:
                     )
                 )
 
-            if response.content:
+            if response.content and not self.output_validators:  # with validators: held until judged
                 agent_response.events.append(
                     AgentEventContent(
                         agent_id=self.id,
@@ -2123,11 +2455,26 @@ class Agent:
                         f"Final response still fails schema validation after "
                         f"{MAX_VALIDATION_RETRIES} retries: {error_msg}"
                     )
-                agent_response.content = response.content
+                answer = response.content
+                if self.output_validators:
+                    verdict = self._judge_output(answer, parsed_data, is_valid, output_retries_used)
+                    if verdict.correction is not None:
+                        output_retries_used += 1
+                        self.history.add_message(Message(role="user", content=verdict.correction))
+                        continue
+                    answer, parsed_data, refused = verdict.content, verdict.parsed, verdict.refused
+                    if answer is not None:
+                        _message.content = answer  # the history keeps what the user is given
+                        self._content_event(agent_response, answer)
+                agent_response.content = answer
                 agent_response.parsed = parsed_data
                 agent_response.messages.append(_message)
                 completed = True
                 break
+
+            if self.output_validators and response.content:
+                # Text of a turn that calls tools: not an answer, nothing to judge.
+                self._content_event(agent_response, response.content)
 
             if response.tool_calls and self.get_all_tools():
                 calls, cut_events = self._settle_cut_short_calls(response.tool_calls, cut_short, agent_response)
@@ -2166,7 +2513,7 @@ class Agent:
             )
         )
 
-        self._finish_run(agent_response, self._end_reason(completed, paused, cut_short, cut_off))
+        self._finish_run(agent_response, self._end_reason(completed, paused, cut_short, cut_off, refused))
 
         return agent_response
 
@@ -2176,6 +2523,7 @@ class Agent:
         input: Union[str, List[Message], List[Dict[str, str]], None] = None,
         context: Optional[Union[str, Dict[str, str]]] = None,
         approvals: Optional[ToolApprovals] = None,
+        deps: Any = None,
     ) -> AgentResponse:
         if in_workflow():
             if self.durability is None:
@@ -2185,10 +2533,17 @@ class Agent:
                 )
             if not getattr(self, "_workflow_copy", False):
                 # Each workflow run gets its own copy (own history), rebuilt identically on replay.
-                return await self.durability.workflow_agent(self).arun(input, context=context, approvals=approvals)
+                return await self.durability.workflow_agent(self).arun(
+                    input, context=context, approvals=approvals, **self._deps_argument(deps)
+                )
+            check_deps = getattr(self.durability, "check_deps", None)
+            if check_deps is not None:
+                check_deps(deps)  # refused now, not in the middle of the run
             await self.durability.before_run(self, input)
         messages, task = self._run_input(input)
         sessions = await self._open_mcp_sessions() if self.mcp_servers else []
+        llm_tools = self.llm.tools
+        self._run_context = RunContext(deps=deps)
         try:
             with self._mcp_sessions_bound(sessions):
                 tools = await self.aget_all_tools() if self.mcp_servers else None
@@ -2196,6 +2551,7 @@ class Agent:
             with scope():
                 return await self._arun(messages, task, context, approvals)
         finally:
+            self._close_run(llm_tools)
             await self._close_mcp_sessions(sessions)
 
     async def _arun(
@@ -2214,6 +2570,7 @@ class Agent:
         )
 
         self._prepare_history(task=task, context=context)
+        self._open_run_context(agent_response)
         self._open_subagent_events(agent_response, stream=False)
         if messages:
             self._pin_task(messages)
@@ -2239,6 +2596,8 @@ class Agent:
 
         num_turns_available = self.max_turns
         validation_retries_left = MAX_VALIDATION_RETRIES
+        output_retries_used = 0
+        refused = False
         force_structured = False
         completed = False
         response = None
@@ -2249,6 +2608,7 @@ class Agent:
         while num_turns_available > 0 and self._can_continue(agent_response):
             num_turns_available -= 1
             self._configure_llm_for_turn(structured=force_structured)
+            await self._aoffer_tools()
             self._before_request(num_turns_available)
 
             await self.history.acompact()
@@ -2276,7 +2636,7 @@ class Agent:
                     )
                 )
 
-            if response.content:
+            if response.content and not self.output_validators:  # with validators: held until judged
                 agent_response.events.append(
                     AgentEventContent(
                         agent_id=self.id,
@@ -2308,11 +2668,26 @@ class Agent:
                         f"Final response still fails schema validation after "
                         f"{MAX_VALIDATION_RETRIES} retries: {error_msg}"
                     )
-                agent_response.content = response.content
+                answer = response.content
+                if self.output_validators:
+                    verdict = await self._ajudge_output(answer, parsed_data, is_valid, output_retries_used)
+                    if verdict.correction is not None:
+                        output_retries_used += 1
+                        self.history.add_message(Message(role="user", content=verdict.correction))
+                        continue
+                    answer, parsed_data, refused = verdict.content, verdict.parsed, verdict.refused
+                    if answer is not None:
+                        _message.content = answer  # the history keeps what the user is given
+                        self._content_event(agent_response, answer)
+                agent_response.content = answer
                 agent_response.parsed = parsed_data
                 agent_response.messages.append(_message)
                 completed = True
                 break
+
+            if self.output_validators and response.content:
+                # Text of a turn that calls tools: not an answer, nothing to judge.
+                self._content_event(agent_response, response.content)
 
             if response.tool_calls and self.get_all_tools():
                 calls, cut_events = self._settle_cut_short_calls(response.tool_calls, cut_short, agent_response)
@@ -2351,7 +2726,7 @@ class Agent:
             )
         )
 
-        self._finish_run(agent_response, self._end_reason(completed, paused, cut_short, cut_off))
+        self._finish_run(agent_response, self._end_reason(completed, paused, cut_short, cut_off, refused))
         if in_workflow() and self.durability is not None:
             await self.durability.after_run(self)
 
@@ -2363,6 +2738,7 @@ class Agent:
         input: Union[str, List[Message], List[Dict[str, str]], None] = None,
         context: Optional[Union[str, Dict[str, str]]] = None,
         approvals: Optional[ToolApprovals] = None,
+        deps: Any = None,
     ) -> Iterator[AgentResponse]:
         if in_workflow():
             raise RuntimeError(
@@ -2373,6 +2749,8 @@ class Agent:
         tools = self.get_all_tools() if self.mcp_servers else None
         scope = self._run_tool_scope(tools)
         events = self._run_stream(agent_response, messages, task, context, approvals)
+        llm_tools = self.llm.tools
+        self._run_context = RunContext(deps=deps)
         try:
             # The catalog is bound only while the stream advances, never across a yield.
             while True:
@@ -2386,6 +2764,7 @@ class Agent:
             raise
         finally:
             events.close()
+            self._close_run(llm_tools)
 
     def _run_stream(
         self,
@@ -2403,6 +2782,7 @@ class Agent:
         yield event
 
         self._prepare_history(task=task, context=context)
+        self._open_run_context(agent_response)
         self._open_subagent_events(agent_response, stream=True)
         if messages:
             self._pin_task(messages)
@@ -2424,6 +2804,8 @@ class Agent:
 
         num_turns_available = self.max_turns
         validation_retries_left = MAX_VALIDATION_RETRIES
+        output_retries_used = 0
+        refused = False
         force_structured = False
         completed = False
         full_content = ""
@@ -2434,6 +2816,7 @@ class Agent:
         while num_turns_available > 0 and self._can_continue(agent_response):
             num_turns_available -= 1
             self._configure_llm_for_turn(structured=force_structured)
+            self._offer_tools()
             self._before_request(num_turns_available)
 
             self.history.compact()
@@ -2464,11 +2847,12 @@ class Agent:
                     yield event
 
                 if chunk.content:
-                    agent_response.content = chunk.content
                     full_content += chunk.content
-                    event = AgentEventContent(agent_id=self.id, run_id=agent_response.run_id, content=chunk.content)
-                    agent_response.events.append(event)
-                    yield event
+                    if not self.output_validators:  # with validators: held until the answer is judged
+                        agent_response.content = chunk.content
+                        event = AgentEventContent(agent_id=self.id, run_id=agent_response.run_id, content=chunk.content)
+                        agent_response.events.append(event)
+                        yield event
 
                 if chunk.tool_calls:
                     final_tool_calls = chunk.tool_calls
@@ -2484,9 +2868,10 @@ class Agent:
             if answer is not None:
                 cut_short = None  # the answer is whole: the limit cut another call of the turn
                 full_content, final_tool_calls = answer, []
-                event = AgentEventContent(agent_id=self.id, run_id=agent_response.run_id, content=answer)
-                agent_response.events.append(event)
-                yield event
+                if not self.output_validators:
+                    event = AgentEventContent(agent_id=self.id, run_id=agent_response.run_id, content=answer)
+                    agent_response.events.append(event)
+                    yield event
 
             if full_thinking:
                 if agent_response.reasoning_content:
@@ -2515,10 +2900,28 @@ class Agent:
                             f"{MAX_VALIDATION_RETRIES} retries: {error_msg}"
                         )
                     agent_response.parsed = parsed_data
+                if self.output_validators:
+                    valid = self.response_model is None or is_valid
+                    verdict = self._judge_output(full_content, agent_response.parsed, valid, output_retries_used)
+                    if verdict.correction is not None:
+                        agent_response.parsed = None
+                        output_retries_used += 1
+                        self.history.add_message(Message(role="user", content=verdict.correction))
+                        continue
+                    full_content, refused = verdict.content, verdict.refused
+                    if self.response_model is not None:
+                        agent_response.parsed = verdict.parsed
+                    if full_content is not None:
+                        _message.content = full_content  # the history keeps what the user is given
+                        yield self._content_event(agent_response, full_content)
                 agent_response.content = full_content
                 agent_response.messages.append(_message)
                 completed = True
                 break
+
+            if self.output_validators and full_content:
+                # Text of a turn that calls tools: not an answer, nothing to judge.
+                yield self._content_event(agent_response, full_content)
 
             if final_tool_calls and self.get_all_tools():
                 final_tool_calls, events = self._settle_cut_short_calls(final_tool_calls, cut_short, agent_response)
@@ -2549,7 +2952,7 @@ class Agent:
         elif not completed:
             agent_response.content = None
 
-        self._finish_run(agent_response, self._end_reason(completed, paused, cut_short, cut_off))
+        self._finish_run(agent_response, self._end_reason(completed, paused, cut_short, cut_off, refused))
         tracer.record_agent_result(agent_response)
         event = AgentEventCompleted(
             agent_id=self.id,
@@ -2566,6 +2969,7 @@ class Agent:
         input: Union[str, List[Message], List[Dict[str, str]], None] = None,
         context: Optional[Union[str, Dict[str, str]]] = None,
         approvals: Optional[ToolApprovals] = None,
+        deps: Any = None,
     ) -> AsyncIterator[AgentResponse]:
         if in_workflow():
             raise RuntimeError(
@@ -2575,6 +2979,8 @@ class Agent:
         messages, task = self._run_input(input)
         sessions = await self._open_mcp_sessions() if self.mcp_servers else []
         events = None
+        llm_tools = self.llm.tools
+        self._run_context = RunContext(deps=deps)
         try:
             # The sessions live in tasks of their own: closing them here is safe even
             # when a dropped stream is finalized by another task than its consumer's.
@@ -2594,6 +3000,7 @@ class Agent:
         finally:
             if events is not None:
                 await events.aclose()
+            self._close_run(llm_tools)
             await self._close_mcp_sessions(sessions)
 
     async def _arun_stream(
@@ -2612,6 +3019,7 @@ class Agent:
         yield event
 
         self._prepare_history(task=task, context=context)
+        self._open_run_context(agent_response)
         self._open_subagent_events(agent_response, stream=True)
         if messages:
             self._pin_task(messages)
@@ -2634,6 +3042,8 @@ class Agent:
 
         num_turns_available = self.max_turns
         validation_retries_left = MAX_VALIDATION_RETRIES
+        output_retries_used = 0
+        refused = False
         force_structured = False
         completed = False
         full_content = ""
@@ -2644,6 +3054,7 @@ class Agent:
         while num_turns_available > 0 and self._can_continue(agent_response):
             num_turns_available -= 1
             self._configure_llm_for_turn(structured=force_structured)
+            await self._aoffer_tools()
             self._before_request(num_turns_available)
 
             await self.history.acompact()
@@ -2674,11 +3085,12 @@ class Agent:
                     yield event
 
                 if chunk.content:
-                    agent_response.content = chunk.content
                     full_content += chunk.content
-                    event = AgentEventContent(agent_id=self.id, run_id=agent_response.run_id, content=chunk.content)
-                    agent_response.events.append(event)
-                    yield event
+                    if not self.output_validators:  # with validators: held until the answer is judged
+                        agent_response.content = chunk.content
+                        event = AgentEventContent(agent_id=self.id, run_id=agent_response.run_id, content=chunk.content)
+                        agent_response.events.append(event)
+                        yield event
 
                 if chunk.tool_calls:
                     final_tool_calls = chunk.tool_calls
@@ -2694,9 +3106,10 @@ class Agent:
             if answer is not None:
                 cut_short = None  # the answer is whole: the limit cut another call of the turn
                 full_content, final_tool_calls = answer, []
-                event = AgentEventContent(agent_id=self.id, run_id=agent_response.run_id, content=answer)
-                agent_response.events.append(event)
-                yield event
+                if not self.output_validators:
+                    event = AgentEventContent(agent_id=self.id, run_id=agent_response.run_id, content=answer)
+                    agent_response.events.append(event)
+                    yield event
 
             if full_thinking:
                 if agent_response.reasoning_content:
@@ -2725,10 +3138,28 @@ class Agent:
                             f"{MAX_VALIDATION_RETRIES} retries: {error_msg}"
                         )
                     agent_response.parsed = parsed_data
+                if self.output_validators:
+                    valid = self.response_model is None or is_valid
+                    verdict = await self._ajudge_output(full_content, agent_response.parsed, valid, output_retries_used)
+                    if verdict.correction is not None:
+                        agent_response.parsed = None
+                        output_retries_used += 1
+                        self.history.add_message(Message(role="user", content=verdict.correction))
+                        continue
+                    full_content, refused = verdict.content, verdict.refused
+                    if self.response_model is not None:
+                        agent_response.parsed = verdict.parsed
+                    if full_content is not None:
+                        _message.content = full_content  # the history keeps what the user is given
+                        yield self._content_event(agent_response, full_content)
                 agent_response.content = full_content
                 agent_response.messages.append(_message)
                 completed = True
                 break
+
+            if self.output_validators and full_content:
+                # Text of a turn that calls tools: not an answer, nothing to judge.
+                yield self._content_event(agent_response, full_content)
 
             if final_tool_calls and self.get_all_tools():
                 final_tool_calls, events = self._settle_cut_short_calls(final_tool_calls, cut_short, agent_response)
@@ -2762,7 +3193,7 @@ class Agent:
         elif not completed:
             agent_response.content = None
 
-        self._finish_run(agent_response, self._end_reason(completed, paused, cut_short, cut_off))
+        self._finish_run(agent_response, self._end_reason(completed, paused, cut_short, cut_off, refused))
         tracer.record_agent_result(agent_response)
         event = AgentEventCompleted(
             agent_id=self.id,
