@@ -357,3 +357,41 @@ def test_without_prepare_tools_the_request_is_the_same_as_before(path):
     _run(passthrough, path, deps=Session())
     strip = [{k: v for k, v in r.items() if k != "objects"} for r in plain.requests]
     assert [{k: v for k, v in r.items() if k != "objects"} for r in passthrough.requests] == strip
+
+
+# ---------------------------------------------------------------------------
+# MCP tools: the run binds one catalog, and prepare_tools filters it
+# ---------------------------------------------------------------------------
+
+
+class _Server:
+    """Stands for an MCP server: its tools are discovered when the run starts."""
+
+    name = "documents"
+
+    def __init__(self):
+        self.listings = 0
+
+    def get_tools(self):
+        self.listings += 1
+        return [Tool(read_document)]
+
+
+@pytest.mark.parametrize("path", PATHS)
+def test_mcp_tools_are_filtered_like_the_others(path):
+    server = _Server()
+    agent = _agent(
+        [_turn(tool_calls=[ATTACH]), _turn(tool_calls=[READ]), _turn("Lu.")],
+        tools=[Tool(attach_document), Tool(list_accounts)],
+        mcp_servers=[server],
+        prepare_tools=prepare,
+    )
+    before = agent.llm.tools
+
+    response = _run(agent, path, deps=Session())
+
+    assert response.content == "Lu."
+    with_documents = ["attach_document", "list_accounts", "read_document"]
+    assert [r["tools"] for r in agent.requests] == [WITHOUT_DOCUMENTS, with_documents, with_documents]
+    assert _tool_results(response) == ["bilan.pdf attached", "content of bilan.pdf"]
+    assert agent.llm.tools is before
