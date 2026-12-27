@@ -312,7 +312,7 @@ def total(prefixes: List[str], year: Optional[int] = None, mode: Literal["debit"
 
 - **Where to set it.** `Tool(function, strict_schema=True)`, `MyTool(strict_schema=True)` for a `BaseTool` subclass, `@agent.tool(strict_schema=True)`. `Agent(strict_tool_schemas=True)` is the default of `@agent.tool` on that agent; it does not rebuild the tools the agent is given. In a harness or a skill's scripts, list the tools yourself: `tools = [Tool(total, strict_schema=True)]`. MCP tools bring their own schema.
 - **What the function receives.** The arguments the model sent, parsed from JSON and passed as they are, in both modes: nothing is converted. With a strict schema an array arrives as a `list` and an integer as an `int`; an `Enum` parameter receives the value (`"credit"`), a model or a dataclass parameter a `dict`.
-- **The default is unchanged in this release and becomes `True` in the next minor version.** A tool written for the default parses text by hand (`"70, 706"`, `int(year)`); with a strict schema it would receive `["70", "706"]` and `2025`. To prepare, search your project for tools whose parameters are annotated with anything other than a bare type, then either adapt the function and set `strict_schema=True`, or keep its behaviour by setting `strict_schema=False` explicitly.
+- **The default is unchanged, and stays so**, so that existing tools keep working: a tool written for the default parses text by hand (`"70, 706"`, `int(year)`), and with a strict schema it would receive `["70", "706"]` and `2025`. Turn `strict_schema=True` on tool by tool, adapting the function at the same time.
 
 ## Agents with Built-in Tools
 

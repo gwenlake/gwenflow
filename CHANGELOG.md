@@ -6,6 +6,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.8.0] — 2026-12-27
+
 ### Added
 
 - `RunContext` and `deps`: `agent.run(..., deps=session)` (also `arun`, `run_stream`, `arun_stream`)
@@ -16,20 +18,20 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `retry` (the attempt number of the call). Function tools, `BaseTool` subclasses, harness tools
   and skill script tools can take it; a teammate or a sub-agent receives the same `deps`. Nothing
   changes for an agent that passes no `deps` and for a tool that takes no context.
-- Tool schemas that follow the annotations, opt-in: `Tool(function, strict_schema=True)`,
-  `BaseTool` subclasses (`MyTool(strict_schema=True)`), `@agent.tool(strict_schema=True)`, and
-  `Agent(strict_tool_schemas=True)` as the default of `@agent.tool`. Also
-  `function_to_json_schema(..., strict=True)`. `List[X]` and the other sequences become arrays of
-  X, `Dict[str, X]` an object, `Optional[X]` X, `Literal` and `Enum` an `enum`, a pydantic model
-  or a dataclass its JSON schema. Arguments are passed as the model sent them, without
-  conversion. **The default is unchanged in this release** (everything but the bare types is sent
-  as `"string"`) **and becomes `True` in the next minor version**: see "Tool schemas that follow
-  the annotations" in the README for the migration check.
-- Harness: `prepare_tools`, `output_validators`, `output_retries` and `on_output_invalid` in
-  `harness.yaml` and in the frontmatter of a subagent's `AGENT.md`. They name functions of the new
-  `functions/*.py` folder of a harness (`file.function`), which are never offered to the model; a
-  name that matches no function is refused when the harness is loaded. `Harness.functions` holds
-  them, and `gwenflow harness check` lists the controls. A harness without these keys is unchanged.
+- `RunContext` in a durable run (Temporal): a tool that takes a context receives it in its
+  activity. `deps` must be serializable by the workflow's data converter and is refused when the
+  run starts otherwise (`DepsNotSerializable`); `TemporalDurability(deps_factory=...)`, sync or
+  async, builds the tool's `ctx.deps` on the worker from the value the workflow carries.
+  `ctx.retry` follows the attempts of the activity. `ctx.messages` and `ctx.usage` do not cross
+  the activity boundary: reading them raises `RunContextFieldUnavailable`.
+  `AgentWorkflow.run_agent(..., deps=...)` keeps `deps` across an approval wait. A tool without a
+  context sends the same activity request as before, so running workflows replay unchanged.
+- `Agent(prepare_tools=...)`: a function `(ctx: RunContext, tools) -> tools`, sync or async, called
+  before every model request, that returns the tools to offer on that turn (a subset of the
+  agent's tools, in the order it wants). A call to a tool that was not offered is answered like a
+  call to a tool that does not exist, and is never submitted for approval. The context budget
+  counts the tools offered. In a durable run it is called in the workflow. An agent without
+  `prepare_tools` sends the same requests as before.
 - Output validators: `Agent(output_validators=[...], output_retries=1, on_output_invalid=...)` and
   `@agent.output_validator`. A validator receives the final answer (the text, or the parsed object
   with a `response_model`) and returns it, rewritten or not; raising `ModelRetry(message)` sends
@@ -42,23 +44,36 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `ModelRetry` raised by a tool: its message is the result of the tool call, the tool is not run
   again in place, and `ctx.retry` counts the calls sent back since the tool last succeeded. Works
   in a durable run.
-- `Agent(prepare_tools=...)`: a function `(ctx: RunContext, tools) -> tools`, sync or async, called
-  before every model request, that returns the tools to offer on that turn (a subset of the
-  agent's tools, in the order it wants). A call to a tool that was not offered is answered like a
-  call to a tool that does not exist, and is never submitted for approval. The context budget
-  counts the tools offered. In a durable run it is called in the workflow. An agent without
-  `prepare_tools` sends the same requests as before.
-- `RunContext` in a durable run (Temporal): a tool that takes a context receives it in its
-  activity. `deps` must be serializable by the workflow's data converter and is refused when the
-  run starts otherwise (`DepsNotSerializable`); `TemporalDurability(deps_factory=...)`, sync or
-  async, builds the tool's `ctx.deps` on the worker from the value the workflow carries.
-  `ctx.retry` follows the attempts of the activity. `ctx.messages` and `ctx.usage` do not cross
-  the activity boundary: reading them raises `RunContextFieldUnavailable`.
-  `AgentWorkflow.run_agent(..., deps=...)` keeps `deps` across an approval wait. A tool without a
-  context sends the same activity request as before, so running workflows replay unchanged.
+- Harness: `prepare_tools`, `output_validators`, `output_retries` and `on_output_invalid` in
+  `harness.yaml` and in the frontmatter of a subagent's `AGENT.md`. They name functions of the new
+  `functions/*.py` folder of a harness (`file.function`), which are never offered to the model; a
+  name that matches no function is refused when the harness is loaded. `Harness.functions` holds
+  them, and `gwenflow harness check` lists the controls. A harness without these keys is unchanged.
+- Tool schemas that follow the annotations, opt-in: `Tool(function, strict_schema=True)`,
+  `BaseTool` subclasses (`MyTool(strict_schema=True)`), `@agent.tool(strict_schema=True)`, and
+  `Agent(strict_tool_schemas=True)` as the default of `@agent.tool`. Also
+  `function_to_json_schema(..., strict=True)`. `List[X]` and the other sequences become arrays of
+  X, `Dict[str, X]` an object, `Optional[X]` X, `Literal` and `Enum` an `enum`, a pydantic model
+  or a dataclass its JSON schema. Arguments are passed as the model sent them, without
+  conversion. **The default is unchanged** (everything but the bare types is sent as `"string"`),
+  so that existing tools keep receiving what they were written for.
 - Model catalog, verified on 2026-12-27. New, with their prices: `claude-opus-5-6`, `claude-sonnet-5-6`,
   `gpt-6.2-cyber`, `gemini-helium`, `mistral-5-flash`, `mistral-5-nano` (also `mistral-5-0-flash`,
   `mistral-5-0-nano`).
+
+### Fixed
+
+- An agent no longer fails without network access because of token counting. tiktoken downloads
+  its encoding on first use, and the memory buffers count with it by default, so a run failed in
+  a container or an air-gapped deployment. `num_tokens_from_string` (and
+  `num_tokens_from_messages`) now fall back to an estimate from the length of the text, 3
+  characters per token, with one warning; the download is tried once per process. An unknown
+  encoding name still raises `ValueError`. With the encoding available, counts are unchanged.
+
+## [1.7.1] — 2026-12-15
+
+### Added
+
 - Model catalog, verified on 2026-12-15. New: `gpt-6.3-astra`, `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6.1-terra`,
   `gpt-6-cyber`, `gpt-5.6-cyber`, `gpt-5.3-codex`, `gpt-5.1`, `claude-fable-5-2`, `claude-mythos-5-2`,
   `gemini-4-carbon`, `gemini-4-neon`, `gemini-4-hydrogen`, `gemini-3.7-flash`, `mistral-medium-3-5`,
@@ -67,6 +82,31 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   format of `Agent.pricing`. It is the provider's standard rate for a short prompt; long-context and
   peak-hour rates are noted in `gwenflow/llms/models.py`. The key is missing for models that are shut
   down or have no first-party rate. gwenflow still computes no cost itself.
+
+### Changed
+
+- The Gwenlake API moves to `https://api.gwenlake.com`: `ChatGwenlake` defaults to
+  `https://api.gwenlake.com/v1`, `GwenlakeEmbeddings` and `GwenlakeReranker` call the same `/v1`. A
+  `base_url` given explicitly is untouched.
+- Default model: `gpt-6-luna` for `ChatOpenAI`, `ResponseOpenAI`, the CLI and the `gwenflow.Agent` flow node, in place
+  of `gpt-5-mini` (shut down by OpenAI on 2026-12-11) and `gpt-4o-mini` (shuts down on 2027-01-14). Without
+  `reasoning_effort="none"` it refuses `temperature`.
+- `ChatOpenAI` sends `reasoning_effort="none"` when an agent has tools and the effort is not set, for the models OpenAI
+  refuses otherwise on Chat Completions (`gpt-6-luna`, `gpt-6-sol`, `gpt-6.1-terra`, `gpt-5.6*`). Only on OpenAI's
+  API: Azure, Gwenlake and any other `base_url` get the same request as before.
+- `mistral-large-latest` is described as Mistral Large 4 (1,048,576 tokens, reasoning), which it now points to.
+- `ChatAnthropic` streams up to 128,000 output tokens by default, instead of 32,000, on the Claude models
+  missing from its table: Fable and Mythos 5.1 and 5.2, Opus 5 and 5.5, Sonnet 5.5, Haiku 5.5.
+
+### Fixed
+
+- `max_tokens` and `max_completion_tokens` work with OpenAI's reasoning models: `ChatOpenAI` sent both as
+  `max_tokens`, which these models refuse.
+
+## [1.7.0] — 2026-12-02
+
+### Added
+
 - `MCPServerStreamableHttp` (and `MCPServerStreamableHttpParams`): MCP servers over the Streamable
   HTTP transport, next to `MCPServerSse` and `MCPServerStdio`. In a harness, `- MCP: {url: ...,
   transport: streamable_http}` (or `http`); `sse` stays the default.
@@ -111,6 +151,80 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   inside its `call_tool` activity.
 - `MCPServer.aget_tools()` and `Agent.aget_all_tools()`: discovery on the caller's event loop.
 - README section "MCP Servers".
+
+### Changed
+
+- An agent discovers the tools of its MCP servers when a run starts, on the caller's event loop,
+  instead of when it is built: building an agent no longer connects to the servers, and `arun` /
+  `arun_stream` work inside a running loop (FastAPI). There, `agent.run()` and `agent.run_stream()`
+  raise an error that points to the async methods. One catalog is used for the whole run.
+- With `arun` / `arun_stream`, async tools run on the caller's loop and synchronous ones in threads.
+- A call to an MCP tool is sent once instead of three times: a call that failed or timed out
+  (`read_timeout`) may have been executed by the server, and nothing says a remote tool can be run
+  twice. The model reads the error and decides. `max_retries` on the MCP servers
+  (`MCPServerStdio(params, max_retries=3)`) brings the attempts back for tools that allow it.
+- An MCP server has `timeout` seconds to answer when its connection opens (5 s by default for SSE,
+  30 s for Streamable HTTP; no limit for stdio unless `timeout` is given, nor with an `auth`, whose
+  flow may wait for a user). A server that accepts the connection and stays silent, such as a
+  Streamable HTTP endpoint given to `MCPServerSse`, raises `MCPConnectionError` instead of blocking
+  the run for `sse_read_timeout` (300 s).
+- The result of an MCP tool is sent to the model once. A server that returns structured content
+  also sends it as text, and both reached the model, with the empty fields of each block
+  (`"annotations":null,"meta":null`): the structured content is now sent alone when the text only
+  repeats it (`{"count":1,"rows":[...]}` instead of `{"type":"text","text":"{\n  \"count\": 1, ...",
+  "annotations":null,"meta":null,"structuredContent":{"count":1,"rows":[...]}}`), and a block no
+  longer carries its empty fields. A result whose text says something else keeps its blocks next
+  to `structuredContent`, as before. Code that read `json.loads(result)["text"]` on such a result
+  reads the structured content instead.
+- `mcp` is pinned to 2.3.0 and `httpx2` is a new dependency.
+
+### Fixed
+
+- A tool call left half-written by the provider's content filter was run, with empty or partial
+  arguments: it is now refused like one cut by the output token limit, and a run whose calls are
+  cut two turns in a row ends with the reason of the cut (`"content_filter"` or `"length"`).
+- A `final_result` call cut by the output token limit could be taken as the whole answer when what
+  was written of it validated (a schema whose fields all have defaults): it is now refused and the
+  model answers again.
+- A run raised `KeyError: 'id'` when the history held a tool call without an `id` (a history
+  written by another system).
+- A delegated agent stopped by the output token limit or the content filter without an answer was
+  reported to the orchestrator as an empty, incomplete answer: it is now a failed delegation.
+- `AgentResponse.to_dict()` and `ToolResponse.to_dict()` raised when the metadata of a tool result
+  could not be copied; such a value is now kept by reference.
+- An async function tool under `TemporalDurability` returned `<coroutine object ...>` to the model.
+
+## [1.6.4] — 2026-11-30
+
+### Fixed
+
+- Durable agents (Temporal): activities no longer retry forever. Temporal's default retry
+  policy has no limit, so a tool that kept failing blocked the run, and the model never saw
+  the error. A tool now gets its own `max_retries` attempts (one if it requires approval),
+  after which the model reads the error as a tool result, as outside Temporal. A model
+  request gets 10 attempts (about 4 minutes), and a client error a retry cannot fix (400, 401, 403, 404...)
+  fails the run at once. Other activities get 3 attempts. An explicit `retry_policy` still
+  wins.
+- Durable agents (Temporal): a model request longer than the heartbeat timeout (30 s by
+  default) no longer fails. The model activities declared a heartbeat timeout but never sent
+  a heartbeat, so the server timed them out and retried them; model requests, reasoning
+  requests and compactions now report they are alive while they run.
+- Durable agents (Temporal): an agent with a `reasoning_model` now works inside a workflow.
+  Its reasoning step ran a second agent without durability, which failed every workflow task;
+  it now runs as a `reasoning_request` activity. Nothing changes outside a workflow.
+- Durable agents (Temporal): options a workflow cannot run (team, sub-agents, MCP servers
+  sharing a name, `context_window="auto"`) are no longer refused when the agent is built, as
+  such an agent runs unchanged outside a workflow. `worker_options()` refuses them when the
+  worker starts, and a run that still reaches one fails with a non-retryable `UnsupportedAgent`
+  error. Before, `context_window="auto"` made the workflow task fail and retry forever.
+- Temporal tests: the server can be given with `TEMPORAL_TEST_SERVER_PATH` (test server) or
+  `TEMPORAL_CLI_PATH` (local dev server); without a server, workflow tests are skipped with
+  the reason instead of failing, except in CI where they still fail.
+
+## [1.6.3] — 2026-11-24
+
+### Added
+
 - `finish_reason="length"` and `"content_filter"`: a run whose final answer was cut short by
   the model's output token limit or by the provider's content filter ends with that reason
   instead of `"stop"`, and `content` keeps what was produced. Every client reports it on the
@@ -137,6 +251,19 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   by the workflow's data converter.
 - `AgentEventToolCompleted` now carries the `tool_name` and `tool_args` of the call it answers
   (the same `tool_args` as `AgentEventToolStarted`); both were left empty.
+
+### Fixed
+
+- A tool that returned `0`, `False`, `[]` or `{}` sent an empty result to the model: the value is
+  now cast to text like any other (`"0"`, `"false"`, `"[]"`, `"{}"`). `None` is still an empty result.
+- `ResponseOpenAI` raised on a response left `incomplete` by `max_output_tokens` or the content
+  filter, losing the partial answer; it now returns it with `finish_reason="length"` /
+  `"content_filter"`. An `incomplete` response for any other reason still raises.
+
+## [1.6.2] — 2026-11-24
+
+### Added
+
 - Durable execution with Temporal, `gwenflow.durability` (install with
   `pip install 'gwenflow[temporal]'`). `TemporalDurability` attaches to an agent
   (`Agent(..., durability=TemporalDurability())`) or a flow
@@ -173,41 +300,6 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- The Gwenlake API moves to `https://api.gwenlake.com`: `ChatGwenlake` defaults to
-  `https://api.gwenlake.com/v1`, `GwenlakeEmbeddings` and `GwenlakeReranker` call the same `/v1`. A
-  `base_url` given explicitly is untouched.
-- Default model: `gpt-6-luna` for `ChatOpenAI`, `ResponseOpenAI`, the CLI and the `gwenflow.Agent` flow node, in place
-  of `gpt-5-mini` (shut down by OpenAI on 2026-12-11) and `gpt-4o-mini` (shuts down on 2027-01-14). Without
-  `reasoning_effort="none"` it refuses `temperature`.
-- `ChatOpenAI` sends `reasoning_effort="none"` when an agent has tools and the effort is not set, for the models OpenAI
-  refuses otherwise on Chat Completions (`gpt-6-luna`, `gpt-6-sol`, `gpt-6.1-terra`, `gpt-5.6*`). Only on OpenAI's
-  API: Azure, Gwenlake and any other `base_url` get the same request as before.
-- `mistral-large-latest` is described as Mistral Large 4 (1,048,576 tokens, reasoning), which it now points to.
-- `ChatAnthropic` streams up to 128,000 output tokens by default, instead of 32,000, on the Claude models
-  missing from its table: Fable and Mythos 5.1 and 5.2, Opus 5 and 5.5, Sonnet 5.5, Haiku 5.5.
-- An agent discovers the tools of its MCP servers when a run starts, on the caller's event loop,
-  instead of when it is built: building an agent no longer connects to the servers, and `arun` /
-  `arun_stream` work inside a running loop (FastAPI). There, `agent.run()` and `agent.run_stream()`
-  raise an error that points to the async methods. One catalog is used for the whole run.
-- With `arun` / `arun_stream`, async tools run on the caller's loop and synchronous ones in threads.
-- A call to an MCP tool is sent once instead of three times: a call that failed or timed out
-  (`read_timeout`) may have been executed by the server, and nothing says a remote tool can be run
-  twice. The model reads the error and decides. `max_retries` on the MCP servers
-  (`MCPServerStdio(params, max_retries=3)`) brings the attempts back for tools that allow it.
-- An MCP server has `timeout` seconds to answer when its connection opens (5 s by default for SSE,
-  30 s for Streamable HTTP; no limit for stdio unless `timeout` is given, nor with an `auth`, whose
-  flow may wait for a user). A server that accepts the connection and stays silent, such as a
-  Streamable HTTP endpoint given to `MCPServerSse`, raises `MCPConnectionError` instead of blocking
-  the run for `sse_read_timeout` (300 s).
-- The result of an MCP tool is sent to the model once. A server that returns structured content
-  also sends it as text, and both reached the model, with the empty fields of each block
-  (`"annotations":null,"meta":null`): the structured content is now sent alone when the text only
-  repeats it (`{"count":1,"rows":[...]}` instead of `{"type":"text","text":"{\n  \"count\": 1, ...",
-  "annotations":null,"meta":null,"structuredContent":{"count":1,"rows":[...]}}`), and a block no
-  longer carries its empty fields. A result whose text says something else keeps its blocks next
-  to `structuredContent`, as before. Code that read `json.loads(result)["text"]` on such a result
-  reads the structured content instead.
-- `mcp` is pinned to 2.3.0 and `httpx2` is a new dependency.
 - Independent branches of a flow run in parallel: a node starts as soon as all its
   parents are done.
 - `FlowRunner.run()` returns the results of every node as a dict instead of printing the
@@ -222,59 +314,6 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `AutoFlow.run()` runs independent agents in parallel.
 - Agent, response, memory and flow identifiers are UUIDv7 instead of UUIDv4.
 
-### Fixed
-
-- An agent no longer fails without network access because of token counting. tiktoken downloads
-  its encoding on first use, and the memory buffers count with it by default, so a run failed in
-  a container or an air-gapped deployment. `num_tokens_from_string` (and
-  `num_tokens_from_messages`) now fall back to an estimate from the length of the text, 3
-  characters per token, with one warning; the download is tried once per process. An unknown
-  encoding name still raises `ValueError`. With the encoding available, counts are unchanged.
-- `max_tokens` and `max_completion_tokens` work with OpenAI's reasoning models: `ChatOpenAI` sent both as
-  `max_tokens`, which these models refuse.
-- Durable agents (Temporal): activities no longer retry forever. Temporal's default retry
-  policy has no limit, so a tool that kept failing blocked the run, and the model never saw
-  the error. A tool now gets its own `max_retries` attempts (one if it requires approval),
-  after which the model reads the error as a tool result, as outside Temporal. A model
-  request gets 10 attempts (about 4 minutes), and a client error a retry cannot fix (400, 401, 403, 404...)
-  fails the run at once. Other activities get 3 attempts. An explicit `retry_policy` still
-  wins.
-- Durable agents (Temporal): a model request longer than the heartbeat timeout (30 s by
-  default) no longer fails. The model activities declared a heartbeat timeout but never sent
-  a heartbeat, so the server timed them out and retried them; model requests, reasoning
-  requests and compactions now report they are alive while they run.
-- Durable agents (Temporal): an agent with a `reasoning_model` now works inside a workflow.
-  Its reasoning step ran a second agent without durability, which failed every workflow task;
-  it now runs as a `reasoning_request` activity. Nothing changes outside a workflow.
-- Durable agents (Temporal): options a workflow cannot run (team, sub-agents, MCP servers
-  sharing a name, `context_window="auto"`) are no longer refused when the agent is built, as
-  such an agent runs unchanged outside a workflow. `worker_options()` refuses them when the
-  worker starts, and a run that still reaches one fails with a non-retryable `UnsupportedAgent`
-  error. Before, `context_window="auto"` made the workflow task fail and retry forever.
-- Temporal tests: the server can be given with `TEMPORAL_TEST_SERVER_PATH` (test server) or
-  `TEMPORAL_CLI_PATH` (local dev server); without a server, workflow tests are skipped with
-  the reason instead of failing, except in CI where they still fail.
-- A tool call left half-written by the provider's content filter was run, with empty or partial
-  arguments: it is now refused like one cut by the output token limit, and a run whose calls are
-  cut two turns in a row ends with the reason of the cut (`"content_filter"` or `"length"`).
-- A `final_result` call cut by the output token limit could be taken as the whole answer when what
-  was written of it validated (a schema whose fields all have defaults): it is now refused and the
-  model answers again.
-- A run raised `KeyError: 'id'` when the history held a tool call without an `id` (a history
-  written by another system).
-- A delegated agent stopped by the output token limit or the content filter without an answer was
-  reported to the orchestrator as an empty, incomplete answer: it is now a failed delegation.
-- `AgentResponse.to_dict()` and `ToolResponse.to_dict()` raised when the metadata of a tool result
-  could not be copied; such a value is now kept by reference.
-- An async function tool under `TemporalDurability` returned `<coroutine object ...>` to the model.
-- A tool that returned `0`, `False`, `[]` or `{}` sent an empty result to the model: the value is
-  now cast to text like any other (`"0"`, `"false"`, `"[]"`, `"{}"`). `None` is still an empty result.
-- `ResponseOpenAI` raised on a response left `incomplete` by `max_output_tokens` or the content
-  filter, losing the partial answer; it now returns it with `finish_reason="length"` /
-  `"content_filter"`. An `incomplete` response for any other reason still raises.
-- The `gwenflow.Agent` flow node ignored the provider of its `model` and could not be
-  given tools (it now accepts `tools`, built-in tool names).
-
 ### Deprecated
 
 - `Agent(commands=...)` is accepted but ignored, with a `DeprecationWarning`; it will be
@@ -288,6 +327,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `agent.history.reset()` and `agent.total_usage` directly.
 - `gwenflow.agents.prompts`: its prompts now live in `gwenflow.agents.agent`
   (`PROMPT_PREVIOUS_INTERACTIONS`, unused, is gone).
+
+### Fixed
+
+- The `gwenflow.Agent` flow node ignored the provider of its `model` and could not be
+  given tools (it now accepts `tools`, built-in tool names).
 
 ## [1.6.0] — 2026-11-17
 
