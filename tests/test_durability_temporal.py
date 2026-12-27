@@ -1592,3 +1592,83 @@ def test_the_context_of_an_activity():
         assert error.value.non_retryable
     assert "not available" in repr(ctx)  # a context can still be logged
     assert dataclasses.replace(ctx, retry=1).deps == {"client": "ACME"}
+
+
+# ---------------------------------------------------------------------------
+# prepare_tools: the tools of a turn are chosen in the workflow
+# ---------------------------------------------------------------------------
+
+
+def only_what_deps_allow(ctx: RunContext[dict], tools: list) -> list:
+    return [tool for tool in tools if tool.name in ctx.deps["allowed"]]
+
+
+gated = Agent(
+    name="gated",
+    llm=RateChat(model="gpt-5-mini", context_window=128000),
+    tools=[Tool(get_currency_rate), Tool(get_rate)],
+    prepare_tools=only_what_deps_allow,
+    history=_history(),
+    durability=TemporalDurability(),
+)
+
+
+@workflow.defn
+class GatedWorkflow(AgentWorkflow):
+    __gwenflow_agents__ = [gated]
+
+    @workflow.run
+    async def run(self, allowed: list) -> str:
+        return (await self.run_agent(gated, "Taux EUR ?", deps={"allowed": allowed})).content
+
+
+def _offered_in(history) -> list:
+    """The tool names of each `model_request` activity recorded in `history`."""
+    names = []
+    for event in history.events:
+        if not event.HasField("activity_task_scheduled_event_attributes"):
+            continue
+        attributes = event.activity_task_scheduled_event_attributes
+        if attributes.activity_type.name.endswith("__model_request"):
+            (request,) = DataConverter.default.payload_converter.from_payloads(attributes.input.payloads)
+            names.append(request["tool_names"])
+    return names
+
+
+def _run_gated(allowed, workflow_id):
+    async def go():
+        async with await _env() as env:
+            opts = _options(GatedWorkflow)
+            async with Worker(env.client, task_queue="q", **opts):
+                out = await env.client.execute_workflow(
+                    GatedWorkflow.run,
+                    allowed,
+                    id=workflow_id,
+                    task_queue="q",
+                    execution_timeout=timedelta(seconds=40),
+                )
+                history = await env.client.get_workflow_handle(workflow_id).fetch_history()
+                await Replayer(workflows=opts["workflows"], workflow_runner=opts["workflow_runner"]).replay_workflow(
+                    history
+                )
+                return out, history
+
+    return asyncio.run(go())
+
+
+def test_prepare_tools_filters_the_tools_of_a_durable_run():
+    content, history = _run_gated(["get_currency_rate"], "wf-gated")
+
+    assert content == "1 EUR = 1.08 USD"
+    # Without the filter both requests would offer `get_rate` too.
+    assert _offered_in(history) == [["get_currency_rate"], ["get_currency_rate"]]
+    assert CALLS["tool"] == 1
+
+
+def test_a_hidden_tool_called_in_a_durable_run_is_answered_as_unknown():
+    content, history = _run_gated(["get_rate"], "wf-gated-hidden")
+
+    assert _offered_in(history) == [["get_rate"], ["get_rate"]]
+    assert content == "1 EUR = Tool get_currency_rate does not exist USD"
+    assert CALLS["tool"] == 0  # no activity ran for the hidden tool
+    assert not _tool_requests(history)

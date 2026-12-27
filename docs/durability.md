@@ -168,6 +168,13 @@ class Ledger(AgentWorkflow):
   when resuming.
 - A tool without a context sends the same activity request as before: the workflows
   already running replay unchanged.
+- **`prepare_tools` runs in the workflow**, before each model request, and the
+  `model_request` activity is sent the names of the tools it kept. Like any workflow
+  code it is replayed: it must be deterministic and do no I/O, so it decides from
+  `ctx.deps` (the serializable value, not what `deps_factory` returns) and
+  `ctx.messages`. Adding `prepare_tools` to an agent, or changing what it returns,
+  changes the requests of the workflows already running: deploy it as any change of
+  workflow code.
 
 ### Activity options
 

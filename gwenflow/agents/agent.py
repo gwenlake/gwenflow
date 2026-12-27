@@ -1,6 +1,7 @@
 import asyncio
 import contextvars
 import copy
+import inspect
 import json
 import math
 import queue
@@ -298,6 +299,14 @@ class Agent:
     tools: List[BaseTool] = field(default_factory=list)
     """A list of tools that the agent can use."""
 
+    prepare_tools: Optional[Callable[[RunContext, List[BaseTool]], Any]] = field(default=None, kw_only=True)
+    """Chooses the tools offered to the model on each turn: `prepare_tools(ctx, tools) -> tools`.
+
+    Called before every model request with the run's `RunContext` and all the agent's
+    tools; returns the ones to offer on that turn, a subset of those it was given (an
+    empty list offers none). Sync or async. A call to a tool that was not offered is
+    answered as a call to a tool that does not exist."""
+
     mcp_servers: List[MCPServer] = field(default_factory=list)
     """A list of MCP servers that the agent can use."""
 
@@ -423,6 +432,9 @@ class Agent:
 
     _run_context: Optional[RunContext] = field(default=None, init=False, repr=False)
     """What the current run shares with its tools (`deps`, usage, run id), from its start to its end."""
+
+    _offered_tools: Optional[set] = field(default=None, init=False, repr=False)
+    """Names of the tools `prepare_tools` offered on the current turn; None when every tool is on offer."""
 
     durability: Optional[Any] = None
     """Durable execution backend, e.g. `TemporalDurability()`. None: plain in-process runs.
@@ -921,6 +933,7 @@ class Agent:
 
     def _open_run_context(self, agent_response: AgentResponse) -> None:
         """Complete the context the entry point opened with the run's `deps`."""
+        self._offered_tools = None  # the calls a run resumes were offered by the run that paused
         self._run_context = RunContext(deps=self._run_deps(), usage=agent_response.usage, run_id=agent_response.run_id)
 
     @staticmethod
@@ -938,6 +951,75 @@ class Agent:
         return replace(
             context, messages=list(self.history.messages), tool_name=tool_call.name, tool_call_id=tool_call.id
         )
+
+    def _turn_tools(self, offered: Any, catalog: List[BaseTool]) -> None:
+        """Put on the wire the tools `prepare_tools` returned for this turn."""
+        if isinstance(offered, BaseTool) or not isinstance(offered, (list, tuple)):
+            raise TypeError(
+                "`prepare_tools` must return the list of the tools to offer (an empty list offers none), "
+                f"got {type(offered).__name__}."
+            )
+        given = {id(tool) for tool in catalog}
+        foreign = [getattr(tool, "name", repr(tool)) for tool in offered if id(tool) not in given]
+        if foreign:
+            raise ValueError(
+                f"`prepare_tools` returned tools it was not given: {foreign}. "
+                "It can only filter or reorder the agent's tools."
+            )
+        tools = list({id(tool): tool for tool in offered}.values())
+        self._offered_tools = {tool.name for tool in tools}
+        if catalog and self.response_model is not None:
+            # As in `_llm_tools`, and also when no tool is offered: the turn is
+            # configured for an agent that has tools (see `_configure_llm_for_turn`).
+            tools.append(self._final_result_tool())
+        self.llm.tools = tools or None
+        self.history.reserved_tokens = self._tools_token_count()
+
+    def _turn_context(self) -> RunContext:
+        """The context of the run before a model request, with the history as it is now."""
+        return replace(self._run_context or RunContext(), messages=list(self.history.messages))
+
+    def _offer_tools(self) -> None:
+        """Ask `prepare_tools` which tools this turn offers. Nothing changes without it."""
+        if self.prepare_tools is None:
+            return
+        catalog = self.get_all_tools()
+        offered = self.prepare_tools(self._turn_context(), list(catalog))
+        if inspect.isawaitable(offered):
+            if _in_event_loop():
+                if inspect.iscoroutine(offered):
+                    offered.close()
+                raise RuntimeError(
+                    "An event loop is running: an agent with an async `prepare_tools` runs with "
+                    "`await agent.arun(...)` or `agent.arun_stream(...)`."
+                )
+
+            async def resolve(awaitable: Any = offered) -> Any:
+                return await awaitable
+
+            offered = asyncio.run(resolve())
+        self._turn_tools(offered, catalog)
+
+    async def _aoffer_tools(self) -> None:
+        """Async twin of `_offer_tools`: an async `prepare_tools` is awaited on the caller's loop."""
+        if self.prepare_tools is None:
+            return
+        catalog = await self.aget_all_tools()
+        offered = self.prepare_tools(self._turn_context(), list(catalog))
+        if inspect.isawaitable(offered):
+            offered = await offered
+        self._turn_tools(offered, catalog)
+
+    def _hidden(self, tool_name: str) -> bool:
+        """Whether `prepare_tools` left this tool out of the current turn."""
+        return self._offered_tools is not None and tool_name not in self._offered_tools
+
+    def _close_run(self, llm_tools: Any) -> None:
+        """Leave the agent as the run found it: no run context, every tool on offer."""
+        self._run_context = None
+        if self.prepare_tools is not None:
+            self.llm.tools = llm_tools
+        self._offered_tools = None
 
     def _finish_run(self, agent_response: AgentResponse, finish_reason: str) -> None:
         agent_response.finish_reason = finish_reason
@@ -1589,7 +1671,8 @@ class Agent:
             tracer.mark_error(message=tool_execution.content, error_type="invalid_final_result")
             return None
 
-        if tool_call.name not in tool_map.keys():
+        if tool_call.name not in tool_map.keys() or self._hidden(tool_call.name):
+            # A tool `prepare_tools` did not offer on this turn is, for the model, a tool that does not exist.
             logger.error(f"Tool {tool_call.name} does not exist")
             tracer.mark_error(message=f"Tool {tool_call.name} does not exist", error_type="unknown_tool")
             tool_execution.content = f"Tool {tool_call.name} does not exist"
@@ -1704,7 +1787,7 @@ class Agent:
 
     def _split_tool_calls(self, tool_calls: List[ToolCall]) -> tuple[List[ToolCall], List[ToolCall]]:
         """Separate the tool calls to run now from those that wait for the user's approval."""
-        gated = {tool.name for tool in self.get_all_tools() if tool.requires_approval}
+        gated = {tool.name for tool in self.get_all_tools() if tool.requires_approval and not self._hidden(tool.name)}
         return [t for t in tool_calls if t.name not in gated], [t for t in tool_calls if t.name in gated]
 
     def _settle_cut_short_calls(
@@ -2035,12 +2118,13 @@ class Agent:
         messages, task = self._run_input(input)
         tools = self.get_all_tools() if self.mcp_servers else None
         scope = self._run_tool_scope(tools)
+        llm_tools = self.llm.tools
         self._run_context = RunContext(deps=deps)
         try:
             with scope():
                 return self._run(messages, task, context, approvals)
         finally:
-            self._run_context = None
+            self._close_run(llm_tools)
 
     def _run(
         self,
@@ -2096,6 +2180,7 @@ class Agent:
         while num_turns_available > 0 and self._can_continue(agent_response):
             num_turns_available -= 1
             self._configure_llm_for_turn(structured=force_structured)
+            self._offer_tools()
             self._before_request(num_turns_available)
 
             # format messages
@@ -2232,6 +2317,7 @@ class Agent:
             await self.durability.before_run(self, input)
         messages, task = self._run_input(input)
         sessions = await self._open_mcp_sessions() if self.mcp_servers else []
+        llm_tools = self.llm.tools
         self._run_context = RunContext(deps=deps)
         try:
             with self._mcp_sessions_bound(sessions):
@@ -2240,7 +2326,7 @@ class Agent:
             with scope():
                 return await self._arun(messages, task, context, approvals)
         finally:
-            self._run_context = None
+            self._close_run(llm_tools)
             await self._close_mcp_sessions(sessions)
 
     async def _arun(
@@ -2295,6 +2381,7 @@ class Agent:
         while num_turns_available > 0 and self._can_continue(agent_response):
             num_turns_available -= 1
             self._configure_llm_for_turn(structured=force_structured)
+            await self._aoffer_tools()
             self._before_request(num_turns_available)
 
             await self.history.acompact()
@@ -2420,6 +2507,7 @@ class Agent:
         tools = self.get_all_tools() if self.mcp_servers else None
         scope = self._run_tool_scope(tools)
         events = self._run_stream(agent_response, messages, task, context, approvals)
+        llm_tools = self.llm.tools
         self._run_context = RunContext(deps=deps)
         try:
             # The catalog is bound only while the stream advances, never across a yield.
@@ -2434,7 +2522,7 @@ class Agent:
             raise
         finally:
             events.close()
-            self._run_context = None
+            self._close_run(llm_tools)
 
     def _run_stream(
         self,
@@ -2484,6 +2572,7 @@ class Agent:
         while num_turns_available > 0 and self._can_continue(agent_response):
             num_turns_available -= 1
             self._configure_llm_for_turn(structured=force_structured)
+            self._offer_tools()
             self._before_request(num_turns_available)
 
             self.history.compact()
@@ -2626,6 +2715,7 @@ class Agent:
         messages, task = self._run_input(input)
         sessions = await self._open_mcp_sessions() if self.mcp_servers else []
         events = None
+        llm_tools = self.llm.tools
         self._run_context = RunContext(deps=deps)
         try:
             # The sessions live in tasks of their own: closing them here is safe even
@@ -2646,7 +2736,7 @@ class Agent:
         finally:
             if events is not None:
                 await events.aclose()
-            self._run_context = None
+            self._close_run(llm_tools)
             await self._close_mcp_sessions(sessions)
 
     async def _arun_stream(
@@ -2698,6 +2788,7 @@ class Agent:
         while num_turns_available > 0 and self._can_continue(agent_response):
             num_turns_available -= 1
             self._configure_llm_for_turn(structured=force_structured)
+            await self._aoffer_tools()
             self._before_request(num_turns_available)
 
             await self.history.acompact()

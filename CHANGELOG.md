@@ -16,6 +16,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `retry` (the attempt number of the call). Function tools, `BaseTool` subclasses, harness tools
   and skill script tools can take it; a teammate or a sub-agent receives the same `deps`. Nothing
   changes for an agent that passes no `deps` and for a tool that takes no context.
+- `Agent(prepare_tools=...)`: a function `(ctx: RunContext, tools) -> tools`, sync or async, called
+  before every model request, that returns the tools to offer on that turn (a subset of the
+  agent's tools, in the order it wants). A call to a tool that was not offered is answered like a
+  call to a tool that does not exist, and is never submitted for approval. The context budget
+  counts the tools offered. In a durable run it is called in the workflow. An agent without
+  `prepare_tools` sends the same requests as before.
 - `RunContext` in a durable run (Temporal): a tool that takes a context receives it in its
   activity. `deps` must be serializable by the workflow's data converter and is refused when the
   run starts otherwise (`DepsNotSerializable`); `TemporalDurability(deps_factory=...)`, sync or

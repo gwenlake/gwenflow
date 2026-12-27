@@ -233,6 +233,28 @@ agent.run("What are the sales of the year?", deps=session)
 - A teammate (`team`) or a sub-agent (`subagents`) the run delegates to receives the same `deps` object.
 - In a durable run (Temporal), the tool runs in an activity: `deps` must be serializable, `TemporalDurability(deps_factory=...)` can load the object on the worker, and `ctx.messages` and `ctx.usage` are not available. See [docs/durability.md](docs/durability.md#run-context-and-deps).
 
+### Choosing the tools of each turn
+
+`prepare_tools` decides, before every model request, which of the agent's tools the model is offered. It reads the run's `RunContext`, so the list can follow the state of the conversation:
+
+```python
+DOCUMENT_TOOLS = {"read_document", "search_document"}
+
+
+def prepare(ctx: RunContext[Session], tools: list[BaseTool]) -> list[BaseTool]:
+    return tools if ctx.deps.documents else [t for t in tools if t.name not in DOCUMENT_TOOLS]
+
+
+agent = Agent(llm=llm, tools=[...], prepare_tools=prepare)
+```
+
+- It is called with all the agent's tools (MCP tools included) and returns the ones to offer on that turn, in the order it wants. It filters: returning a tool it was not given, or anything but a list, raises an error before the request is sent. An empty list offers no tool.
+- It may be sync or async. An async one needs `arun` or `arun_stream` when an event loop is already running.
+- A call to a tool that was not offered on the turn is answered with the message of a tool that does not exist, and the run continues; such a call is never submitted for approval. A call approved by the user runs when the run resumes, whatever `prepare_tools` says by then.
+- The context budget counts the tools actually offered. With a `response_model`, the `final_result` tool stays on offer.
+- Teammates and sub-agents have their own configuration: `prepare_tools` applies to the agent it is set on.
+- In a durable run it is called in workflow code: it must be deterministic and do no I/O (see [docs/durability.md](docs/durability.md#run-context-and-deps)).
+
 `response.finish_reason` tells how the run ended: `"stop"`, `"length"` when the final answer was cut by the model's output token limit, `"content_filter"` when the provider's filter stopped it (`content` holds what was produced in both cases; a run whose tool calls are cut twice in a row also ends with `"length"`), `"max_turns"`, `"approval_required"` or `"interrupted"`.
 
 ## Agents with Built-in Tools
