@@ -17,7 +17,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Iterator
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError, create_model
-from tenacity import RetryError, retry, retry_if_not_exception_type, stop_after_attempt, wait_exponential
+from tenacity import RetryError, retry, retry_if_exception, stop_after_attempt, wait_exponential
 
 from gwenflow.exceptions import ModelRetry
 from gwenflow.logger import logger
@@ -25,6 +25,19 @@ from gwenflow.types.run_context import RunContext, context_parameter
 
 # The context of the run that is calling a tool, bound by the agent around the call.
 _RUN_CONTEXT: contextvars.ContextVar[RunContext | None] = contextvars.ContextVar("gwenflow_run_context", default=None)
+
+
+def _is_failure(error: BaseException) -> bool:
+    """Whether a tool that raised `error` is run again.
+
+    `ModelRetry` is a request to the model, not a failure. An interruption that is not an
+    `Exception` (`asyncio.CancelledError`, `KeyboardInterrupt`, `SystemExit`) stops the run:
+    running the tool again would swallow the cancellation of a stopped or timed out run.
+    """
+    return isinstance(error, Exception) and not isinstance(error, ModelRetry)
+
+
+_RETRY_FAILURES = retry_if_exception(_is_failure)
 
 
 @contextmanager
@@ -519,7 +532,7 @@ class BaseTool(ABC):
         _retry = retry(
             stop=stop_after_attempt(attempts),
             wait=wait_exponential(multiplier=1, min=1, max=10),
-            retry=retry_if_not_exception_type(ModelRetry),  # a request to the model, not a failure to retry
+            retry=_RETRY_FAILURES,
             reraise=True,
         )
         try:
@@ -540,7 +553,7 @@ class BaseTool(ABC):
         _retry = retry(
             stop=stop_after_attempt(attempts),
             wait=wait_exponential(multiplier=1, min=1, max=10),
-            retry=retry_if_not_exception_type(ModelRetry),  # a request to the model, not a failure to retry
+            retry=_RETRY_FAILURES,
             reraise=True,
         )
         try:
