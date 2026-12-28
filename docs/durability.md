@@ -116,6 +116,86 @@ print(await handle.result())
 If `timeout` expires before every pending call is decided, `run_agent` raises
 `asyncio.TimeoutError`.
 
+### Run context and `deps`
+
+A tool that takes a `RunContext` (see the README) works in a durable run, with one
+difference that comes from where things run: the agent loop is in the workflow, the tool
+in an activity, in another process. What the tool reads of the run travels inside the
+activity request.
+
+```python
+async def load_session(value: dict) -> Session:        # runs on the worker, in the activity: I/O is allowed
+    return await sessions.load(value["conversation_id"])
+
+
+agent = Agent(name="ledger", llm=..., tools=[...], durability=TemporalDurability(deps_factory=load_session))
+
+
+@workflow.defn
+class Ledger(AgentWorkflow):
+    __gwenflow_agents__ = [agent]
+
+    @workflow.run
+    async def run(self, prompt: str, conversation_id: str) -> str:
+        response = await self.run_agent(agent, prompt, deps={"conversation_id": conversation_id})
+        return response.content
+```
+
+- **`deps` must be serializable** by the workflow's data converter: a dict, a pydantic
+  model, a dataclass, an id. Anything else is refused when the run starts, before the first
+  model request, with a non-retryable `DepsNotSerializable` error; it never fails later, in
+  the middle of a run. `deps` is recorded in the workflow history with each call to a
+  context tool: keep it small, and keep secrets out of it.
+- **`deps_factory`** (optional, sync or async) is called in the tool's activity with the
+  value the workflow carries, and what it returns is the tool's `ctx.deps`. Without it,
+  `ctx.deps` is the value as the data converter restores it: a model or a dataclass arrives
+  as a dict (`deps_factory=Session.model_validate` rebuilds it). In workflow code,
+  `deps` stays the value given to the run: the factory does I/O, which a workflow cannot.
+- **What a tool can read.** `ctx.deps`, `ctx.tool_name`, `ctx.tool_call_id` and `ctx.run_id`
+  cross the boundary, and `ctx.retry` follows the attempts of the activity (0, then 1, 2...
+  when Temporal retries it). `ctx.messages` and `ctx.usage` do not: the history can exceed
+  Temporal's payload limit, and the usage is counted in the workflow. Reading either one in
+  an activity raises a non-retryable `RunContextFieldUnavailable` error, which the model
+  reads as the tool's result, rather than returning an empty value that would pass for the
+  state of the run.
+- **A tool cannot change an object that lives in the workflow.** State that tools build up
+  during a conversation (the file being worked on, the figures already returned) must live
+  in a store that the factory reads and the tool writes (a database, Redis), keyed by
+  something in `deps`. Outside Temporal nothing changes: `deps` can be any live object, and
+  the factory is not used.
+- `AgentWorkflow.run_agent(agent, input, deps=...)` gives `deps` to the run and to each of
+  its resumptions after an approval. With `agent.arun()` called directly, pass `deps` again
+  when resuming.
+- A tool without a context sends the same activity request as before: the workflows
+  already running replay unchanged.
+- **`ModelRetry` raised by a tool** crosses the boundary: the activity completes (it
+  is not a failure, and Temporal does not retry it) and the model reads the message
+  as the result of the call.
+- **Output validators run in an activity** (`validate_output`), one per final answer,
+  never in workflow code: a real check reads the state of the conversation, often from
+  a store. The activity runs all the validators, and `on_output_invalid` when the answer
+  is refused to the end; the workflow records the verdict, so a replay calls no
+  validator. In the activity `ctx.deps` is what `deps_factory` returns, and
+  `ctx.messages` is available (the history is sent, as it is to a model request);
+  `ctx.usage` is not. With a `response_model`, the validators receive and return the
+  model object. `output_history` applies as in any run: the workflow writes the
+  history. A validator that raises anything but `ModelRetry` fails the activity,
+  which Temporal retries (3 attempts by default) before the run fails.
+- **`validate_arguments`** is applied in the tool's activity: arguments that do not fit
+  complete the activity with the message the model reads, as a `ModelRetry` does.
+- **`dynamic_instructions` runs in the workflow**, before each model request, under the
+  same rules as `prepare_tools` below.
+- **`prepare_tools` runs in the workflow**, before each model request, and the
+  `model_request` activity is sent the names of the tools it kept. It receives the
+  same `ToolDefinition` copies as outside a workflow; a description or parameters it
+  changed travel with that request (`tool_definitions`), and only then, so a function
+  that only filters sends the same request as before. Like any workflow
+  code it is replayed: it must be deterministic and do no I/O, so it decides from
+  `ctx.deps` (the serializable value, not what `deps_factory` returns) and
+  `ctx.messages`. Adding `prepare_tools` to an agent, or changing what it returns,
+  changes the requests of the workflows already running: deploy it as any change of
+  workflow code.
+
 ### Activity options
 
 ```python

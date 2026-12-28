@@ -10,8 +10,11 @@ my_harness/
 ├── output_schema.json      the JSON Schema of the answer (or `output_schema` in harness.yaml)
 ├── skills/<name>/SKILL.md  skills
 ├── subagents/<name>/AGENT.md   team members: frontmatter = definition, body = instructions
-└── tools/*.py              tools: a module-level `tools` list, else every public annotated
-                            and documented function
+├── tools/*.py              tools: a module-level `tools` list, else every public annotated
+│                           and documented function
+└── functions/*.py          the functions the definitions name (`prepare_tools: file.function`,
+                            `dynamic_instructions`, `output_validators`, `on_output_invalid`);
+                            never offered to the model
 ```
 
 An agent can also be one file: a Pydantic AI spec (``agent.yaml``, ``.json``), or a markdown
@@ -34,7 +37,7 @@ import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple, Type, Union
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Type, Union
 
 import yaml
 from pydantic import BaseModel, ConfigDict, ValidationError
@@ -65,7 +68,7 @@ PROMPT_PARTS = (
 OUTPUT_SCHEMA_FILE = "output_schema.json"
 CAPABILITY_TOOLS = {"WebSearch": "DuckDuckGoSearchTool", "WebFetch": "WebsiteReaderTool"}
 """Pydantic AI capabilities that a gwenflow tool provides."""
-ADDED_FIELDS = ("tools", "skills", "team", "mcp_servers")
+ADDED_FIELDS = ("tools", "skills", "team", "mcp_servers", "output_validators")
 """`Agent` fields where what the code passes is added to what the harness holds, not replaced."""
 
 _VARIABLE = re.compile(r"\{\{\s*([A-Za-z_]\w*)\s*\}\}")
@@ -98,6 +101,9 @@ class Harness:
     reasoning_effort: Optional[str] = None
     """Set by the ``Thinking`` capability."""
     subagents: List[Subagent] = field(default_factory=list)
+    functions: Dict[str, Callable] = field(default_factory=dict)
+    """The public functions of ``functions/*.py``, by ``file.function``: what ``prepare_tools``,
+    ``output_validators`` and ``on_output_invalid`` name in the definitions."""
 
     @property
     def name(self) -> str:
@@ -132,6 +138,8 @@ class Harness:
 
         harness = cls._from_config(path, config, CONFIG_FILE)
         harness.subagents = _read_subagents(path / "subagents", harness.tools)
+        for sub in harness.subagents:
+            _controls(sub.config, harness.functions, f"subagents/{sub.name}/AGENT.md")
         return harness
 
     @classmethod
@@ -153,6 +161,9 @@ class Harness:
         """The harness of a definition: its capabilities read, its tools and skills loaded."""
         harness = cls(path=path, config=config)
         tools = _read_tools(path / "tools") if path.is_dir() else []
+        tools = _with_schemas(tools, config.typed_tool_schemas, config.validate_tool_arguments)
+        harness.functions = _read_functions(path / "functions") if path.is_dir() else {}
+        _controls(config, harness.functions, where, in_directory=path.is_dir())
         skills_options = SkillsCapability()
 
         for entry in config.capabilities:
@@ -232,7 +243,11 @@ class Harness:
             "description": self.config.description,
             "instructions": self.instructions(variables, skills=skills) or None,
             "llm": backend,
-            "tools": list(self.tools),
+            "tools": _with_schemas(
+                self.tools,
+                agent_kwargs.get("typed_tool_schemas", self.config.typed_tool_schemas),
+                agent_kwargs.get("validate_tool_arguments", self.config.validate_tool_arguments),
+            ),
             "skills": self._loaded_skills(skills),
             "team": [self._build_subagent(sub, backend, variables, skills) for sub in self.subagents] or None,
             "mcp_servers": [_mcp_server(server, self.directory) for server in self.mcp_servers],
@@ -243,6 +258,7 @@ class Harness:
             params["response_model"] = schema_model(self.config.output_schema)
         if self.config.max_turns is not None:
             params["max_turns"] = self.config.max_turns
+        params.update(_controls(self.config, self.functions, self.name))
         if self.config.long_term_memory is not None and "memory" not in agent_kwargs:
             params["memory"] = _long_term_memory(self.config.long_term_memory, variables)
         for key, value in agent_kwargs.items():
@@ -262,13 +278,14 @@ class Harness:
             params["max_turns"] = sub.config.max_turns
         if not self.skill_script_tools:
             params["skill_script_tools"] = False
+        params.update(_controls(sub.config, self.functions, where))
         instructions = self._render(sub.config.instructions or "", variables, where, skills)
         return Agent(
             name=sub.name,
             description=sub.config.description,
             instructions=_join(instructions, self._inline_skills(skills)) or None,
             llm=backend,
-            tools=list(sub.tools),
+            tools=_with_schemas(sub.tools, sub.config.typed_tool_schemas, sub.config.validate_tool_arguments),
             skills=self._loaded_skills(skills),
             **params,
         )
@@ -434,6 +451,32 @@ def _read_subagents(folder: Path, harness_tools: List[BaseTool]) -> List[Subagen
     return subagents
 
 
+WRAPPED = "_harness_function"
+"""Set on the tools the harness made itself from a function of ``tools/*.py``."""
+
+
+def _wrap(function: Callable, **options: Any) -> Tool:
+    tool = Tool(function, **options)
+    setattr(tool, WRAPPED, True)
+    return tool
+
+
+def _with_schemas(tools: List[BaseTool], typed: bool, validate: bool) -> List[BaseTool]:
+    """``tools`` for an agent whose definition sets ``typed_tool_schemas`` and ``validate_tool_arguments``.
+
+    The tools the harness wrapped itself are wrapped again when their schema or their
+    validation is not what is asked; every other tool is kept as it is: a ``Tool`` a tool
+    file built, a tool of `gwenflow.tools`. Validating implies a typed schema.
+    """
+    typed, validate = bool(typed) or bool(validate), bool(validate)
+    return [
+        _wrap(tool.function, typed_schema=typed, validate_arguments=validate)
+        if getattr(tool, WRAPPED, False) and (tool.typed_schema, tool.validate_arguments) != (typed, validate)
+        else tool
+        for tool in tools
+    ]
+
+
 def _read_tools(folder: Path) -> List[BaseTool]:
     """``tools/*.py``: a module-level ``tools`` list, else every public annotated and documented function."""
     if not folder.is_dir():
@@ -443,17 +486,82 @@ def _read_tools(folder: Path) -> List[BaseTool]:
     for script in sorted(folder.glob("*.py")):
         if script.name.startswith("_"):
             continue
-        module = _import(f"{package}.{script.stem}", script)
+        module = _import(f"{package}.{script.stem}", script, "tools")
         if isinstance(getattr(module, "tools", None), list):
             tools.extend(module.tools)
             continue
         for fn_name, fn in inspect.getmembers(module, inspect.isfunction):
             if not fn_name.startswith("_") and fn.__module__ == module.__name__ and fn.__doc__ and fn.__annotations__:
-                tools.append(Tool(fn))
+                tools.append(_wrap(fn))
     return tools
 
 
-def _import(module_name: str, script: Path) -> Any:
+def _read_functions(folder: Path) -> Dict[str, Callable]:
+    """``functions/*.py``: every public function a file defines, by ``file.function``.
+
+    Unlike those of ``tools/``, these are never offered to the model: the definitions name them
+    as ``prepare_tools``, ``output_validators`` and ``on_output_invalid``.
+    """
+    if not folder.is_dir():
+        return {}
+    package = "gwenflow_harness_" + hashlib.sha256(str(folder).encode()).hexdigest()[:12]
+    functions: Dict[str, Callable] = {}
+    for script in sorted(folder.glob("*.py")):
+        if script.name.startswith("_"):
+            continue
+        module = _import(f"{package}.{script.stem}", script, "functions")
+        for fn_name, fn in inspect.getmembers(module, inspect.isfunction):
+            if not fn_name.startswith("_") and fn.__module__ == module.__name__:
+                functions[f"{script.stem}.{fn_name}"] = fn
+    return functions
+
+
+def _function(functions: Dict[str, Callable], reference: str, where: str) -> Callable:
+    """The function a definition names: ``file.function``, or ``function`` when one file only defines it."""
+    if reference in functions:
+        return functions[reference]
+    named = sorted(key for key in functions if key.rsplit(".", 1)[1] == reference)
+    if len(named) == 1:
+        return functions[named[0]]
+    if named:
+        raise HarnessError(f"{where}: several functions are named '{reference}': write one of {named}")
+    known = f"functions/ holds {sorted(functions)}" if functions else "the harness has no functions/*.py"
+    raise HarnessError(f"{where}: no function '{reference}': {known}")
+
+
+def _controls(config: Any, functions: Dict[str, Callable], where: str, *, in_directory: bool = True) -> Dict[str, Any]:
+    """The `Agent` arguments for the controls a definition sets, its function names resolved."""
+    named = [config.dynamic_instructions, config.prepare_tools, config.on_output_invalid, *config.output_validators]
+    if not in_directory and any(named):
+        raise HarnessError(
+            f"{where}: `dynamic_instructions`, `prepare_tools`, `output_validators` and `on_output_invalid` name functions of the "
+            "`functions/` folder of a harness directory; with an agent file, pass them to `build_agent`"
+        )
+    params: Dict[str, Any] = {}
+    if config.dynamic_instructions:
+        params["dynamic_instructions"] = _function(
+            functions, config.dynamic_instructions, f"{where}: dynamic_instructions"
+        )
+    if config.prepare_tools:
+        params["prepare_tools"] = _function(functions, config.prepare_tools, f"{where}: prepare_tools")
+    if config.output_validators:
+        params["output_validators"] = [
+            _function(functions, name, f"{where}: output_validators") for name in config.output_validators
+        ]
+    if config.output_retries is not None:
+        params["output_retries"] = config.output_retries
+    if config.output_history is not None:
+        params["output_history"] = config.output_history
+    if config.on_output_invalid:
+        params["on_output_invalid"] = _function(functions, config.on_output_invalid, f"{where}: on_output_invalid")
+    if config.typed_tool_schemas:  # the defaults of `@agent.tool` on the agent
+        params["typed_tool_schemas"] = True
+    if config.validate_tool_arguments:
+        params["validate_tool_arguments"] = True
+    return params
+
+
+def _import(module_name: str, script: Path, folder: str) -> Any:
     spec = importlib.util.spec_from_file_location(module_name, script)
     module = importlib.util.module_from_spec(spec)
     sys.modules[module_name] = module  # so its functions can be pickled and introspected
@@ -461,7 +569,7 @@ def _import(module_name: str, script: Path) -> Any:
         spec.loader.exec_module(module)
     except Exception as e:
         sys.modules.pop(module_name, None)
-        raise HarnessError(f"tools/{script.name}: {type(e).__name__}: {e}") from e
+        raise HarnessError(f"{folder}/{script.name}: {type(e).__name__}: {e}") from e
     return module
 
 

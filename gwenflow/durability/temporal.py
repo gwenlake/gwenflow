@@ -18,22 +18,24 @@ from dataclasses import asdict, dataclass, field
 from datetime import timedelta
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
-from pydantic import TypeAdapter
+from pydantic import BaseModel, TypeAdapter
 from temporalio import activity, workflow
 from temporalio.common import RetryPolicy
 from temporalio.exceptions import ApplicationError
 
 from gwenflow.durability.agents import (
     _RESPONSE,
+    MODEL_RETRY_RESULT,
     _ActivityChat,
     _ActivityTool,
     _MemoryTool,
     _query_text,
     _RecordedReads,
 )
+from gwenflow.durability.context import activity_context, validation_context
 from gwenflow.durability.errors import GwenflowDurabilityError
 from gwenflow.durability.flows import FLOW_NODE_ACTIVITY, flow_node, node_activity_config
-from gwenflow.exceptions import BackgroundResponseTimeoutError
+from gwenflow.exceptions import BackgroundResponseTimeoutError, ModelRetry
 from gwenflow.flows.flows import Flow, Node
 from gwenflow.llms.base import BackgroundRequest, background_request
 from gwenflow.memory.long_term.toolset import FlushReport, MemoryState
@@ -159,6 +161,19 @@ async def _model_response(llm: Any, messages: Any) -> Dict[str, Any]:
     return _RESPONSE.dump_python(response, mode="json")
 
 
+def _dump_output(parsed: Any) -> Any:
+    """A parsed answer as the data converter can carry it."""
+    return parsed.model_dump(mode="json") if isinstance(parsed, BaseModel) else parsed
+
+
+def _restore_output(agent: Any, parsed: Any) -> Any:
+    """A parsed answer back as the agent's `response_model`, on either side of the activity."""
+    model = agent.response_model
+    if parsed is not None and isinstance(model, type) and issubclass(model, BaseModel):
+        return model.model_validate(parsed)
+    return parsed
+
+
 @dataclass
 class TemporalDurability:
     activity_config: workflow.ActivityConfig = field(default_factory=lambda: dict(DEFAULT_ACTIVITY_CONFIG))
@@ -175,6 +190,12 @@ class TemporalDurability:
     """Called with the workflow-side agent before a model request when Temporal
     suggests continuing as new. It should call `workflow.continue_as_new(...)`
     with what the workflow needs to resume (e.g. `[m.to_dict() for m in agent.history.messages]`)."""
+
+    deps_factory: Optional[Callable[[Any], Any]] = None
+    """Called on the worker, in the activity of a tool that takes a `RunContext`, with the
+    `deps` value of the run: what it returns (or resolves to, if async) is the tool's `ctx.deps`.
+    Use it to load the object a tool works on from the id the workflow carries. Without it,
+    `ctx.deps` is the value as the data converter restores it (a dict for a model or a dataclass)."""
 
     _target: Any = field(default=None, init=False, repr=False)
     _activities: List[Callable] = field(default_factory=list, init=False, repr=False)
@@ -276,6 +297,10 @@ class TemporalDurability:
                 tools_by_name[d["name"]] = _MCPTool(
                     _mcp_name=d["name"], _mcp_description=d["description"], _mcp_parameters=d["parameters"]
                 )
+            for d in request.get("tool_definitions") or []:  # what `prepare_tools` changed for this request
+                described = copy.copy(tools_by_name[d["name"]])
+                described.description, described.parameters = d["description"], d["parameters"]
+                tools_by_name[d["name"]] = described
             names = request["tool_names"]
             llm.tools = [tools_by_name[n] for n in names] if names else None
             llm.tool_choice = request["tool_choice"]
@@ -297,12 +322,50 @@ class TemporalDurability:
                 tool = {t.name: t for t in durability._target.tools}[request["name"]]
             else:
                 tool = await asyncio.to_thread(durability._mcp_tool, server, request["name"])
+            try:
+                arguments = tool._validated(request["arguments"])  # `validate_arguments`, as `tool.run` does
+            except ModelRetry as retry:
+                return {MODEL_RETRY_RESULT: retry.message}
+            if tool.takes_context:
+                if "context" not in request:
+                    raise ApplicationError(
+                        f"Tool {tool.name!r} takes a RunContext on this worker, but the workflow sent none: "
+                        "the workflow and the activity run different versions of the tool.",
+                        type="RunContextMissing",
+                        non_retryable=True,
+                    )
+                context = await activity_context(request["context"], durability.deps_factory, activity.info().attempt)
+                arguments = {**arguments, tool._context_param: context}
             # A single attempt: retries belong to Temporal, not to tenacity inside the activity.
-            result = tool._cast_result(await asyncio.to_thread(tool._run, **request["arguments"]))
+            try:
+                result = tool._cast_result(await asyncio.to_thread(tool._run, **arguments))
+            except ModelRetry as retry:
+                # Not a failure: the activity completes, and the workflow gives the message to the model.
+                return {MODEL_RETRY_RESULT: retry.message}
             if isinstance(result, ToolReturn):
                 # Its metadata must be serializable by the workflow's data converter.
                 return {"return_value": result.return_value, "metadata": result.metadata}
             return result
+
+        @activity.defn(name=self._activity_name("validate_output"))
+        async def validate_output(request: Dict[str, Any]) -> Dict[str, Any]:
+            # The whole judgment runs here: the validators, and `on_output_invalid` when
+            # the answer is refused to the end. The workflow only records the verdict.
+            agent = durability._target
+            context = await validation_context(request["context"], durability.deps_factory)
+            parsed = _restore_output(agent, request["parsed"])
+            # In a thread: a synchronous validator may block, an async one gets a loop of its own.
+            verdict = await _alive(
+                asyncio.to_thread(
+                    agent._judge_output, request["content"], parsed, request["valid"], request["retries_used"], context
+                )
+            )
+            return {
+                "content": verdict.content,
+                "parsed": _dump_output(verdict.parsed),
+                "correction": verdict.correction,
+                "refused": verdict.refused,
+            }
 
         @activity.defn(name=self._activity_name("compact_history"))
         async def compact_history(request: Dict[str, Any]) -> Dict[str, Any]:
@@ -359,7 +422,7 @@ class TemporalDurability:
                 "report": _FLUSH_REPORT.dump_python(report, mode="json"),
             }
 
-        activities = [model_request, call_tool, compact_history]
+        activities = [model_request, call_tool, compact_history, validate_output]
         if self._target.reasoning_model is not None:
             activities.append(reasoning_request)
         if self._target.mcp_servers:
@@ -413,6 +476,43 @@ class TemporalDurability:
             history.summary = data["summary"] or ""
             history._summarized_upto = data["summarized_upto"]
         return None
+
+    async def judge_output(
+        self, agent: Any, content: Optional[str], parsed: Any, valid: bool, retries_used: int, context: Any
+    ) -> Dict[str, Any]:
+        """Workflow side: have the output validators judge a final answer in an activity."""
+        verdict = await workflow.execute_activity(
+            self._activity_name("validate_output"),
+            {
+                "content": content,
+                "parsed": _dump_output(parsed),
+                "valid": valid,
+                "retries_used": retries_used,
+                "context": {
+                    "deps": context.deps,
+                    "run_id": context.run_id,
+                    "messages": [m.to_dict() for m in context.messages],
+                },
+            },
+            **self._config(),
+        )
+        verdict["parsed"] = _restore_output(agent, verdict["parsed"])
+        return verdict
+
+    def check_deps(self, deps: Any) -> None:
+        """Refuse, when the run starts, `deps` that could not be sent to a tool's activity."""
+        if deps is None:
+            return
+        try:
+            workflow.payload_converter().to_payloads([deps])
+        except Exception as e:
+            raise ApplicationError(
+                f"The `deps` of a durable run must be serializable by the workflow's data converter "
+                f"(a dict, a pydantic model, a dataclass...): {type(deps).__name__} is not ({e}). "
+                "Pass an id and load the object on the worker with `TemporalDurability(deps_factory=...)`.",
+                type="DepsNotSerializable",
+                non_retryable=True,
+            ) from e
 
     async def before_run(self, agent: Any, input: Any = None) -> None:
         if getattr(agent, "_mcp_pending", False):

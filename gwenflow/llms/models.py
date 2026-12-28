@@ -28,7 +28,7 @@ def _usd(
     return pricing
 
 
-# Last verified: 2026-12-15
+# Last verified: 2026-12-27
 # Keys are lowercase: `lookup_model_info` lowercases the requested name before
 # matching, so `Qwen/Qwen3.6-35B-A3B` finds `qwen3.6-35b-a3b`.
 MODELS: dict[str, ModelInfo] = {
@@ -41,6 +41,7 @@ MODELS: dict[str, ModelInfo] = {
     "gpt-6-astra": {"context_window": 1050000, "reasoning": True},  # 2026-09-04
     "gpt-6-sol": {"context_window": 1050000, "reasoning": True},  # 2026-09-22
     "gpt-6-luna": {"context_window": 1050000, "reasoning": True},  # 2026-09-22
+    "gpt-6.2-cyber": {"context_window": 1050000, "reasoning": True},  # 2026-12-21, trusted access only
     "gpt-6-cyber": {"context_window": 1050000, "reasoning": True},  # trusted access only
     "gpt-5.6": {"context_window": 1050000, "reasoning": True},  # alias -> gpt-5.6-sol
     "gpt-5.6-cyber": {"context_window": 400000, "reasoning": True},  # trusted access only
@@ -83,6 +84,7 @@ MODELS: dict[str, ModelInfo] = {
     "claude-mythos-5-1": {"context_window": 1000000, "reasoning": True},  # 2026-10-06, trusted access only
     "claude-mythos-5": {"context_window": 1000000, "reasoning": True},  # Project Glasswing only
     "claude-mythos-preview": {"context_window": 1000000, "reasoning": True},  # -> claude-mythos-5
+    "claude-opus-5-6": {"context_window": 1000000, "reasoning": True},  # 2026-12-21, thinking always on
     "claude-opus-5-5": {"context_window": 1000000, "reasoning": True},  # 2026-09-22, thinking always on
     "claude-opus-5": {"context_window": 1000000, "reasoning": True},  # thinking on by default
     "claude-opus-4-8": {"context_window": 1000000, "reasoning": True},
@@ -94,6 +96,7 @@ MODELS: dict[str, ModelInfo] = {
     "claude-opus-4-1-20250805": {"context_window": 200000, "reasoning": True},
     "claude-opus-4-0": {"context_window": 200000, "reasoning": True},  # retired 2026-06-15
     "claude-opus-4-20250514": {"context_window": 200000, "reasoning": True},
+    "claude-sonnet-5-6": {"context_window": 1000000, "reasoning": True},  # 2026-12-21, thinking always on
     "claude-sonnet-5-5": {"context_window": 1000000, "reasoning": True},  # 2026-09-28, adaptive thinking
     "claude-sonnet-5": {"context_window": 1000000, "reasoning": True},  # thinking on by default
     "claude-sonnet-4-6": {"context_window": 1000000, "reasoning": True},
@@ -112,6 +115,7 @@ MODELS: dict[str, ModelInfo] = {
     # --- GOOGLE ---
     "gemini-4-carbon": {"context_window": 1048576, "reasoning": True},  # 2026-11-10, flagship
     "gemini-4-neon": {"context_window": 1048576, "reasoning": True},  # 2026-11-18
+    "gemini-helium": {"context_window": 1048576, "reasoning": True},  # 2026-12-18, succeeds gemini-4-hydrogen
     "gemini-4-hydrogen": {"context_window": 1048576, "reasoning": True},  # 2026-11-12
     "gemini-4-argon": {"context_window": 1048576, "reasoning": True},  # deprecated, routed to gemini-4-carbon
     "gemini-3.8-flash": {"context_window": 1048576, "reasoning": True},  # 2026-09
@@ -187,6 +191,11 @@ MODELS: dict[str, ModelInfo] = {
     "codestral-2508": {"context_window": 256000, "reasoning": False},  # deprecated, retires 2026-12-31
     "codestral-latest": {"context_window": 256000, "reasoning": False},  # -> codestral-2508
     "codestral-2501": {"context_window": 256000, "reasoning": False},
+    # Mistral 5 (v5.0), public preview since 2026-12-17, open weights. Mistral lists no reasoning control for them.
+    "mistral-5-flash": {"context_window": 1048576, "reasoning": False},
+    "mistral-5-0-flash": {"context_window": 1048576, "reasoning": False},  # same model
+    "mistral-5-nano": {"context_window": 1048576, "reasoning": False},
+    "mistral-5-0-nano": {"context_window": 1048576, "reasoning": False},  # same model
     "mistral-large-4": {"context_window": 1048576, "reasoning": True},  # also served as mistral-large-4-0
     "mistral-large-2512": {"context_window": 262144, "reasoning": False},  # Large 3, deprecated, retires 2027-04-30
     "mistral-large-latest": {"context_window": 1048576, "reasoning": True},  # -> mistral-large-4
@@ -285,7 +294,7 @@ MODELS: dict[str, ModelInfo] = {
 
 # Standard (not batch, not fast mode) text rate billed by the model's own provider,
 # for a short prompt; a router or a cloud reselling the same model may bill another.
-# Last verified: 2026-12-15. No entry: shut down, or open weights with no first-party rate.
+# Last verified: 2026-12-27. No entry: shut down, or open weights with no first-party rate.
 # Order of the figures: input, output, cache_read, cache_write.
 PRICING: dict[str, ModelPricing] = {
     # OPENAI: above 272K prompt tokens, input and cache x2, output x1.5 (1M-window models)
@@ -297,6 +306,7 @@ PRICING: dict[str, ModelPricing] = {
     "gpt-6-astra": _usd(10, 50, 1, 12.5),
     "gpt-6-sol": _usd(2, 10, 0.2, 2.5),
     "gpt-6-luna": _usd(0.1, 0.5, 0.01, 0.125),
+    "gpt-6.2-cyber": _usd(40, 200, 2, 50),
     "gpt-6-cyber": _usd(20, 100, 2, 25),
     "gpt-5.6": _usd(5, 30, 0.5, 6.25),
     "gpt-5.6-cyber": _usd(12.5, 75, 1.25, 15.625),
@@ -324,6 +334,7 @@ PRICING: dict[str, ModelPricing] = {
     "claude-mythos-5-2": _usd(8, 40, 0.2, 10),
     "claude-mythos-5-1": _usd(10, 50, 0.25, 12.5),
     "claude-mythos-5": _usd(10, 50, 1, 12.5),
+    "claude-opus-5-6": _usd(4, 20, 0.2, 5),
     "claude-opus-5-5": _usd(4, 20, 0.2, 5),
     "claude-opus-5": _usd(5, 25, 0.5, 6.25),
     "claude-opus-4-8": _usd(5, 25, 0.5, 6.25),
@@ -335,6 +346,7 @@ PRICING: dict[str, ModelPricing] = {
     "claude-opus-4-1-20250805": _usd(15, 75, 1.5, 18.75),
     "claude-opus-4-0": _usd(15, 75, 1.5, 18.75),
     "claude-opus-4-20250514": _usd(15, 75, 1.5, 18.75),
+    "claude-sonnet-5-6": _usd(2, 10, 0.1, 2.5),
     "claude-sonnet-5-5": _usd(2, 10, 0.1, 2.5),
     "claude-sonnet-5": _usd(2, 10, 0.2, 2.5),
     "claude-sonnet-4-6": _usd(3, 15, 0.3, 3.75),
@@ -348,6 +360,7 @@ PRICING: dict[str, ModelPricing] = {
     # GOOGLE
     "gemini-4-carbon": _usd(4, 20, 0.2),
     "gemini-4-neon": _usd(3, 15, 0.15),
+    "gemini-helium": _usd(1.5, 7.5, 0.075),
     "gemini-4-hydrogen": _usd(1.5, 7.5, 0.075),
     "gemini-4-argon": _usd(4, 20, 0.2),
     "gemini-3.8-flash": _usd(0.75, 3.75, 0.075),  # from 2027-01-01: 1.5, 7.5, 0.15
@@ -376,6 +389,10 @@ PRICING: dict[str, ModelPricing] = {
     # MISTRAL
     "codestral-2508": _usd(0.3, 0.9, 0.03),
     "codestral-latest": _usd(0.3, 0.9, 0.03),
+    "mistral-5-flash": _usd(0.21, 0.6, 0.025),
+    "mistral-5-0-flash": _usd(0.21, 0.6, 0.025),
+    "mistral-5-nano": _usd(0.105, 0.3, 0.0125),
+    "mistral-5-0-nano": _usd(0.105, 0.3, 0.0125),
     "mistral-large-4": _usd(0.7, 2.1, 0.07),
     "mistral-large-2512": _usd(0.5, 1.5, 0.05),
     "mistral-large-latest": _usd(0.7, 2.1, 0.07),

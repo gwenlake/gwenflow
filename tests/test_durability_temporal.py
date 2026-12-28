@@ -1255,3 +1255,867 @@ def test_an_unsupported_agent_fails_the_run_instead_of_hanging():
     with pytest.raises(WorkflowFailureError) as failure:
         asyncio.run(go())
     assert "team" in str(failure.value.cause)
+
+
+# ---------------------------------------------------------------------------
+# RunContext and deps: carried to the activity of a tool that takes a context
+# ---------------------------------------------------------------------------
+
+with workflow.unsafe.imports_passed_through():
+    from gwenflow import RunContext
+    from gwenflow.durability.agents import _ActivityTool
+    from gwenflow.durability.context import UNAVAILABLE_FIELD, activity_context
+
+SEEN: list = []  # what the context tools read, in the activities
+
+
+@pytest.fixture(autouse=True)
+def reset_seen():
+    SEEN.clear()
+
+
+@dataclass
+class ClientRef:
+    """Serializable deps: what the workflow carries."""
+
+    client: str
+
+
+@dataclass
+class LedgerSession:
+    """What a tool works on, loaded on the worker by a `deps_factory`."""
+
+    client: str
+    loaded_by: str
+
+
+class Opaque:
+    """Deps the data converter cannot serialize."""
+
+
+def load_session(value: dict) -> LedgerSession:
+    return LedgerSession(client=value["client"], loaded_by="sync factory")
+
+
+async def aload_session(value: dict) -> LedgerSession:
+    return LedgerSession(client=value["client"], loaded_by="async factory")
+
+
+def get_scoped_rate(ctx: RunContext[dict], currency: str) -> str:
+    """Exchange rate for a currency, for the client of the run."""
+    CALLS["tool"] += 1
+    SEEN.append(
+        {
+            "deps": ctx.deps,
+            "tool_name": ctx.tool_name,
+            "tool_call_id": ctx.tool_call_id,
+            "retry": ctx.retry,
+            "run_id": ctx.run_id,
+        }
+    )
+    return "1.08"
+
+
+async def get_scoped_rate_async(ctx: RunContext[dict], currency: str) -> str:
+    """Exchange rate for a currency, for the client of the run. Async: the activity must await it."""
+    return get_scoped_rate(ctx, currency)
+
+
+def get_flaky_scoped_rate(ctx: RunContext[dict], currency: str) -> str:
+    """Exchange rate for a currency (its provider fails once)."""
+    CALLS["tool"] += 1
+    SEEN.append(ctx.retry)
+    if ctx.retry == 0:
+        raise ValueError("provider unavailable")
+    return "1.08"
+
+
+def get_rate_from_history(ctx: RunContext[dict], currency: str) -> str:
+    """Exchange rate for a currency, read from the history (which an activity does not have)."""
+    CALLS["tool"] += 1
+    return str(len(ctx.messages))
+
+
+def _scoped_agent(name, tool, **durability):
+    return Agent(
+        name=name,
+        llm=RateChat(model="gpt-5-mini", context_window=128000),
+        tools=[tool],
+        history=_history(),
+        durability=TemporalDurability(**durability),
+    )
+
+
+scoped = _scoped_agent("scoped", Tool(get_scoped_rate, name="get_currency_rate"))
+scoped_async = _scoped_agent("scoped-async", Tool(get_scoped_rate_async, name="get_currency_rate"))
+scoped_factory = _scoped_agent(
+    "scoped-factory", Tool(get_scoped_rate, name="get_currency_rate"), deps_factory=load_session
+)
+scoped_async_factory = _scoped_agent(
+    "scoped-async-factory", Tool(get_scoped_rate, name="get_currency_rate"), deps_factory=aload_session
+)
+scoped_flaky = _scoped_agent("scoped-flaky", Tool(get_flaky_scoped_rate, name="get_currency_rate", max_retries=2))
+scoped_history = _scoped_agent("scoped-history", Tool(get_rate_from_history, name="get_currency_rate"))
+scoped_approval = _scoped_agent(
+    "scoped-approval", Tool(get_scoped_rate, name="get_currency_rate", requires_approval=True)
+)
+
+SCOPED_AGENTS = {
+    "plain": scoped,
+    "async": scoped_async,
+    "factory": scoped_factory,
+    "async factory": scoped_async_factory,
+    "flaky": scoped_flaky,
+    "history": scoped_history,
+}
+DEPS = {
+    "dict": lambda: {"client": "ACME"},
+    "dataclass": lambda: ClientRef(client="ACME"),
+    "opaque": Opaque,
+    "none": lambda: None,
+}
+
+
+@workflow.defn
+class ScopedWorkflow(AgentWorkflow):
+    __gwenflow_agents__ = list(SCOPED_AGENTS.values())
+
+    @workflow.run
+    async def run(self, agent: str, deps: str) -> list:
+        response = await SCOPED_AGENTS[agent].arun("Taux EUR ?", deps=DEPS[deps]())
+        return [response.content, response.run_id]
+
+
+@workflow.defn
+class ScopedApprovalWorkflow(AgentWorkflow):
+    __gwenflow_agents__ = [scoped_approval]
+
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await self.run_agent(scoped_approval, prompt, deps={"client": "ACME"})).content
+
+
+def _tool_requests(history) -> list:
+    """The request of each `call_tool` activity recorded in `history`."""
+    requests = []
+    for event in history.events:
+        if not event.HasField("activity_task_scheduled_event_attributes"):
+            continue
+        attributes = event.activity_task_scheduled_event_attributes
+        if attributes.activity_type.name.endswith("__call_tool"):
+            requests.extend(DataConverter.default.payload_converter.from_payloads(attributes.input.payloads))
+    return requests
+
+
+def _run_scoped(agent, deps, workflow_id):
+    async def go():
+        async with await _env() as env:
+            opts = _options(ScopedWorkflow)
+            async with Worker(env.client, task_queue="q", **opts):
+                out = await env.client.execute_workflow(
+                    ScopedWorkflow.run,
+                    args=[agent, deps],
+                    id=workflow_id,
+                    task_queue="q",
+                    execution_timeout=timedelta(seconds=60),
+                )
+                history = await env.client.get_workflow_handle(workflow_id).fetch_history()
+                calls, seen = dict(CALLS), list(SEEN)
+                await Replayer(workflows=opts["workflows"], workflow_runner=opts["workflow_runner"]).replay_workflow(
+                    history
+                )
+                return out, history, calls, seen
+
+    return asyncio.run(go())
+
+
+@pytest.mark.parametrize("agent", ["plain", "async"])
+def test_a_context_tool_receives_the_deps_of_a_durable_run(agent):
+    (content, run_id), history, calls, seen = _run_scoped(agent, "dict", f"wf-scoped-{agent}")
+
+    assert content == "1 EUR = 1.08 USD"
+    assert seen == [
+        {
+            "deps": {"client": "ACME"},
+            "tool_name": "get_currency_rate",
+            "tool_call_id": "call_1",
+            "retry": 0,
+            "run_id": run_id,
+        }
+    ]
+    # The context travels in the activity request; the history of the conversation does not.
+    assert _tool_requests(history) == [
+        {
+            "name": "get_currency_rate",
+            "arguments": {"currency": "EUR"},
+            "context": {
+                "deps": {"client": "ACME"},
+                "tool_name": "get_currency_rate",
+                "tool_call_id": "call_1",
+                "retry": 0,
+                "run_id": run_id,
+            },
+        }
+    ]
+    assert CALLS == calls and SEEN == seen  # the replay ran no model and no tool
+
+
+def test_without_a_factory_the_tool_reads_deps_as_the_converter_restores_them():
+    _, _, _, seen = _run_scoped("plain", "dataclass", "wf-scoped-dataclass")
+    assert seen[0]["deps"] == {"client": "ACME"}  # a dataclass crosses as a dict: a `deps_factory` rebuilds it
+
+
+def test_a_run_without_deps_gives_the_tool_none():
+    (content, _), _, _, seen = _run_scoped("plain", "none", "wf-scoped-none")
+    assert content == "1 EUR = 1.08 USD"
+    assert seen[0]["deps"] is None
+
+
+@pytest.mark.parametrize(("agent", "loaded_by"), [("factory", "sync factory"), ("async factory", "async factory")])
+def test_deps_factory_builds_the_deps_on_the_worker(agent, loaded_by):
+    (content, _), history, _, seen = _run_scoped(agent, "dataclass", f"wf-scoped-{agent.replace(' ', '-')}")
+
+    assert content == "1 EUR = 1.08 USD"
+    assert seen[0]["deps"] == LedgerSession(client="ACME", loaded_by=loaded_by)
+    # The workflow carries the serializable value, never what the factory returns.
+    assert _tool_requests(history)[0]["context"]["deps"] == {"client": "ACME"}
+
+
+def test_deps_that_cannot_be_serialized_are_refused_when_the_run_starts():
+    with pytest.raises(WorkflowFailureError) as failure:
+        _run_scoped("plain", "opaque", "wf-scoped-opaque")
+
+    cause = failure.value.cause
+    assert isinstance(cause, ApplicationError)
+    assert cause.type == "DepsNotSerializable"
+    assert "Opaque" in str(cause) and "deps_factory" in str(cause)
+    assert CALLS == {"llm": 0, "tool": 0}  # refused before the first model request
+
+
+def test_retry_follows_the_attempts_of_the_activity():
+    (content, _), _, _, seen = _run_scoped("flaky", "dict", "wf-scoped-flaky")
+    assert content == "1 EUR = 1.08 USD"
+    assert seen == [0, 1]
+
+
+def test_reading_the_history_in_an_activity_fails_with_a_clear_error():
+    (content, _), _, calls, _ = _run_scoped("history", "dict", "wf-scoped-history")
+
+    # The model reads the error, as for any failing tool; the call is not retried.
+    assert "`ctx.messages` is not available to a tool in a durable run" in content
+    assert calls["tool"] == 1
+
+
+def test_a_tool_without_a_context_sends_the_same_request_as_before():
+    async def go():
+        async with await _env() as env:
+            async with Worker(env.client, task_queue="q", **_options(FinanceWorkflow)):
+                await env.client.execute_workflow(
+                    FinanceWorkflow.run,
+                    "Taux EUR ?",
+                    id="wf-unchanged",
+                    task_queue="q",
+                    execution_timeout=timedelta(seconds=40),
+                )
+                return await env.client.get_workflow_handle("wf-unchanged").fetch_history()
+
+    history = asyncio.run(go())
+    # Exactly what `_ActivityTool.arun` sent before the context existed, deps or not.
+    assert _tool_requests(history) == [{"name": "get_currency_rate", "arguments": {"currency": "EUR"}}]
+
+
+def test_run_agent_keeps_the_deps_across_an_approval_wait():
+    async def go():
+        async with await _env() as env:
+            async with Worker(env.client, task_queue="q2", **_options(ScopedApprovalWorkflow)):
+                handle = await env.client.start_workflow(
+                    ScopedApprovalWorkflow.run, "Taux EUR ?", id="wf-scoped-approval", task_queue="q2"
+                )
+                pending = []
+                for _ in range(100):
+                    pending = await handle.query(ScopedApprovalWorkflow.get_pending_approvals)
+                    if pending:
+                        break
+                    await asyncio.sleep(0.1)
+                seen_before_approval = list(SEEN)
+                await handle.signal(ScopedApprovalWorkflow.approve, args=[pending[0]["tool_call_id"], True])
+                return seen_before_approval, await handle.result()
+
+    seen_before_approval, result = asyncio.run(go())
+
+    assert seen_before_approval == []
+    assert result == "1 EUR = 1.08 USD"
+    # The tool ran in the run that resumed after the approval, which was given the deps again.
+    assert [s["deps"] for s in SEEN] == [{"client": "ACME"}]
+
+
+# -- no server ---------------------------------------------------------------
+
+
+def test_a_context_tool_runs_normally_outside_a_workflow():
+    session = LedgerSession(client="ACME", loaded_by="the application")
+    response = asyncio.run(scoped_factory.arun("Taux EUR ?", deps=session))
+    scoped_factory.history.reset()
+
+    assert response.content == "1 EUR = 1.08 USD"
+    # Outside a workflow nothing is serialized and the factory is not used: the tool reads the live object.
+    assert SEEN[0]["deps"] is session
+    assert SEEN[0]["run_id"] == response.run_id
+
+
+def test_the_activity_proxy_takes_the_context_of_the_tool_it_wraps():
+    assert _ActivityTool.wrap(Tool(get_scoped_rate), scoped.durability).takes_context
+    assert not _ActivityTool.wrap(Tool(get_currency_rate), finance.durability).takes_context
+    assert list(_ActivityTool.wrap(Tool(get_scoped_rate), scoped.durability).parameters["properties"]) == ["currency"]
+
+
+def test_the_context_of_an_activity():
+    request = {"deps": {"client": "ACME"}, "tool_name": "t", "tool_call_id": "c1", "retry": 0, "run_id": "r1"}
+
+    ctx = asyncio.run(activity_context(request, None, attempt=3))
+    assert (ctx.deps, ctx.tool_name, ctx.tool_call_id, ctx.run_id) == ({"client": "ACME"}, "t", "c1", "r1")
+    assert ctx.retry == 2  # the third attempt of the activity
+
+    assert asyncio.run(activity_context(request, load_session, attempt=1)).deps.loaded_by == "sync factory"
+    assert asyncio.run(activity_context(request, aload_session, attempt=1)).deps.loaded_by == "async factory"
+
+    for read in (
+        lambda: len(ctx.messages),
+        lambda: list(ctx.messages),
+        lambda: ctx.messages[-1],
+        lambda: bool(ctx.messages),
+        lambda: ctx.usage.requests,
+    ):
+        with pytest.raises(ApplicationError) as error:
+            read()
+        assert error.value.type == UNAVAILABLE_FIELD
+        assert error.value.non_retryable
+    assert "not available" in repr(ctx)  # a context can still be logged
+    assert dataclasses.replace(ctx, retry=1).deps == {"client": "ACME"}
+
+
+# ---------------------------------------------------------------------------
+# prepare_tools: the tools of a turn are chosen in the workflow
+# ---------------------------------------------------------------------------
+
+
+def only_what_deps_allow(ctx: RunContext[dict], tools: list) -> list:
+    return [tool for tool in tools if tool.name in ctx.deps["allowed"]]
+
+
+gated = Agent(
+    name="gated",
+    llm=RateChat(model="gpt-5-mini", context_window=128000),
+    tools=[Tool(get_currency_rate), Tool(get_rate)],
+    prepare_tools=only_what_deps_allow,
+    history=_history(),
+    durability=TemporalDurability(),
+)
+
+
+@workflow.defn
+class GatedWorkflow(AgentWorkflow):
+    __gwenflow_agents__ = [gated]
+
+    @workflow.run
+    async def run(self, allowed: list) -> str:
+        return (await self.run_agent(gated, "Taux EUR ?", deps={"allowed": allowed})).content
+
+
+def _offered_in(history) -> list:
+    """The tool names of each `model_request` activity recorded in `history`."""
+    names = []
+    for event in history.events:
+        if not event.HasField("activity_task_scheduled_event_attributes"):
+            continue
+        attributes = event.activity_task_scheduled_event_attributes
+        if attributes.activity_type.name.endswith("__model_request"):
+            (request,) = DataConverter.default.payload_converter.from_payloads(attributes.input.payloads)
+            names.append(request["tool_names"])
+    return names
+
+
+def _run_gated(allowed, workflow_id):
+    async def go():
+        async with await _env() as env:
+            opts = _options(GatedWorkflow)
+            async with Worker(env.client, task_queue="q", **opts):
+                out = await env.client.execute_workflow(
+                    GatedWorkflow.run,
+                    allowed,
+                    id=workflow_id,
+                    task_queue="q",
+                    execution_timeout=timedelta(seconds=40),
+                )
+                history = await env.client.get_workflow_handle(workflow_id).fetch_history()
+                await Replayer(workflows=opts["workflows"], workflow_runner=opts["workflow_runner"]).replay_workflow(
+                    history
+                )
+                return out, history
+
+    return asyncio.run(go())
+
+
+def test_prepare_tools_filters_the_tools_of_a_durable_run():
+    content, history = _run_gated(["get_currency_rate"], "wf-gated")
+
+    assert content == "1 EUR = 1.08 USD"
+    # Without the filter both requests would offer `get_rate` too.
+    assert _offered_in(history) == [["get_currency_rate"], ["get_currency_rate"]]
+    assert CALLS["tool"] == 1
+
+
+def test_a_hidden_tool_called_in_a_durable_run_is_answered_as_unknown():
+    content, history = _run_gated(["get_rate"], "wf-gated-hidden")
+
+    assert _offered_in(history) == [["get_rate"], ["get_rate"]]
+    assert content == "1 EUR = Tool get_currency_rate does not exist USD"
+    assert CALLS["tool"] == 0  # no activity ran for the hidden tool
+    assert not _tool_requests(history)
+
+
+SENT_TOOLS = []
+"""What the model of `described` was sent for each request: (name, description, parameters) per tool."""
+
+
+class DescribedChat(RateChat):
+    async def ainvoke(self, input=None, **kw):
+        SENT_TOOLS.append([(t.name, t.description, t.parameters) for t in self.tools or []])
+        return await super().ainvoke(input, **kw)
+
+
+def describe_for_the_client(ctx: RunContext[dict], tools: list) -> list:
+    """Before the first tool result, describes `get_currency_rate` for the client of the run."""
+    if any(m.role == "tool" for m in ctx.messages):
+        return tools
+    for tool in tools:
+        if tool.name == "get_currency_rate":
+            tool.description = f"Exchange rate for {ctx.deps['client']} (one of {len(tools)} tools)."
+            tool.parameters["properties"]["currency"]["enum"] = ["EUR", "USD"]
+    return list(reversed(tools))
+
+
+described = Agent(
+    name="described",
+    llm=DescribedChat(model="gpt-5-mini", context_window=128000),
+    tools=[Tool(get_currency_rate), Tool(get_rate)],
+    prepare_tools=describe_for_the_client,
+    history=_history(),
+    durability=TemporalDurability(),
+)
+
+
+@workflow.defn
+class DescribedWorkflow(AgentWorkflow):
+    __gwenflow_agents__ = [described]
+
+    @workflow.run
+    async def run(self, client: str) -> str:
+        return (await self.run_agent(described, "Taux EUR ?", deps={"client": client})).content
+
+
+def test_a_definition_changed_by_prepare_tools_reaches_the_model_of_a_durable_run():
+    SENT_TOOLS.clear()
+    original = ("get_currency_rate", "Exchange rate for a currency.", {"currency": {"type": "string"}})
+
+    async def go():
+        async with await _env() as env:
+            opts = _options(DescribedWorkflow)
+            async with Worker(env.client, task_queue="q", **opts):
+                out = await env.client.execute_workflow(
+                    DescribedWorkflow.run,
+                    "ACME",
+                    id="wf-described",
+                    task_queue="q",
+                    execution_timeout=timedelta(seconds=40),
+                )
+                history = await env.client.get_workflow_handle("wf-described").fetch_history()
+                await Replayer(workflows=opts["workflows"], workflow_runner=opts["workflow_runner"]).replay_workflow(
+                    history
+                )
+                return out, history
+
+    content, history = asyncio.run(go())
+
+    assert content == "1 EUR = 1.08 USD"
+    first, second = SENT_TOOLS
+    # The function saw both tools, and its order and its changes are what the model was sent.
+    assert [name for name, _, _ in first] == ["get_rate", "get_currency_rate"]
+    name, description, parameters = first[1]
+    assert description == "Exchange rate for ACME (one of 2 tools)."
+    assert parameters["properties"] == {"currency": {"type": "string", "enum": ["EUR", "USD"]}}
+    # The next request starts again from the tool, and the worker's own tool was never changed.
+    assert [(n, d, p["properties"]) for n, d, p in second] == [original, ("get_rate", "Current EUR/USD rate.", {})]
+    tool = described.tools[0]
+    assert (tool.name, tool.description, tool.parameters["properties"]) == original
+    # Only the request of the turn that changed a definition carries one.
+    requests = []
+    for event in history.events:
+        if event.HasField("activity_task_scheduled_event_attributes"):
+            attributes = event.activity_task_scheduled_event_attributes
+            if attributes.activity_type.name.endswith("__model_request"):
+                requests.extend(DataConverter.default.payload_converter.from_payloads(attributes.input.payloads))
+    assert [d["name"] for d in requests[0]["tool_definitions"]] == ["get_currency_rate"]
+    assert "tool_definitions" not in requests[1]
+    assert CALLS["tool"] == 1
+
+
+# ---------------------------------------------------------------------------
+# ModelRetry in a tool, and output validators
+# ---------------------------------------------------------------------------
+
+with workflow.unsafe.imports_passed_through():
+    from gwenflow import ModelRetry
+
+
+def get_rate_by_iso_code(currency: str) -> str:
+    """Exchange rate for a currency, by ISO code."""
+    CALLS["tool"] += 1
+    raise ModelRetry("Use the ISO code of the currency.")
+
+
+picky = Agent(
+    name="picky",
+    llm=RateChat(model="gpt-5-mini", context_window=128000),
+    tools=[Tool(get_rate_by_iso_code, name="get_currency_rate")],
+    history=_history(),
+    durability=TemporalDurability(),
+)
+
+
+@workflow.defn
+class PickyWorkflow(AgentWorkflow):
+    __gwenflow_agents__ = [picky]
+
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await self.run_agent(picky, prompt)).content
+
+
+def test_model_retry_in_a_tool_of_a_durable_run_is_the_result_of_the_call():
+    async def go():
+        async with await _env() as env:
+            opts = _options(PickyWorkflow)
+            async with Worker(env.client, task_queue="q", **opts):
+                out = await env.client.execute_workflow(
+                    PickyWorkflow.run,
+                    "Taux EUR ?",
+                    id="wf-picky",
+                    task_queue="q",
+                    execution_timeout=timedelta(seconds=40),
+                )
+                history = await env.client.get_workflow_handle("wf-picky").fetch_history()
+                await Replayer(workflows=opts["workflows"], workflow_runner=opts["workflow_runner"]).replay_workflow(
+                    history
+                )
+                return out, history
+
+    content, history = asyncio.run(go())
+
+    # The model reads the message alone, and the activity is not retried: it did not fail.
+    assert content == "1 EUR = Use the ISO code of the currency. USD"
+    assert CALLS["tool"] == 1
+    assert not any(e.HasField("activity_task_failed_event_attributes") for e in history.events)
+
+
+# -- output validators: judged in an activity ---------------------------------
+
+with workflow.unsafe.imports_passed_through():
+    from pydantic import BaseModel
+
+
+@dataclass(kw_only=True)
+class AnswerChat(ChatBase):
+    """Answers at once; each correction request it reads gives a new answer."""
+
+    response_format: object = None
+    structured: bool = False
+
+    async def ainvoke(self, input=None, **kw):
+        CALLS["llm"] += 1
+        corrections = len([m for m in input if m.get("role") == "user" and "Corrige" in str(m.get("content"))])
+        text = f'{{"amount": {corrections}}}' if self.structured else f"réponse {corrections}"
+        return ModelResponse(parts=[TextContent(content=text)])
+
+    def invoke(self, *a, **k):
+        raise NotImplementedError
+
+    def stream(self, *a, **k):
+        raise NotImplementedError
+
+    async def astream(self, *a, **k):
+        raise NotImplementedError
+        yield
+
+
+def accept_the_correction(ctx: RunContext[dict], text: str) -> str:
+    SEEN.append({"deps": ctx.deps, "retry": ctx.retry, "roles": [m.role for m in ctx.messages], "text": text})
+    if text == "réponse 0":
+        raise ModelRetry("Corrige la réponse.")
+    client = ctx.deps.client if isinstance(ctx.deps, LedgerSession) else ctx.deps["client"]
+    return f"{text} [validée pour {client}]"
+
+
+def refuse_everything(text: str) -> str:
+    SEEN.append(text)
+    raise ModelRetry("Corrige encore.")
+
+
+async def apologize(ctx: RunContext[dict], last_text: str) -> str:
+    return f"Pas de réponse fiable pour {ctx.deps['client']} (dernière : {last_text})."
+
+
+class Amount(BaseModel):
+    amount: int
+    checked: bool = False
+
+
+def positive_amount(amount: Amount) -> Amount:
+    SEEN.append(amount)
+    if amount.amount < 1:
+        raise ModelRetry("Corrige : le montant doit être positif.")
+    return amount.model_copy(update={"checked": True})
+
+
+def _answer_agent(name, **kwargs):
+    structured = "response_model" in kwargs
+    durability = TemporalDurability(deps_factory=kwargs.pop("deps_factory", None))
+    return Agent(
+        name=name,
+        llm=AnswerChat(model="gpt-5-mini", context_window=128000, structured=structured),
+        history=_history(),
+        durability=durability,
+        **kwargs,
+    )
+
+
+VALIDATED_AGENTS = {
+    "corrected": _answer_agent("validated", output_validators=[accept_the_correction]),
+    "factory": _answer_agent(
+        "validated-factory", output_validators=[accept_the_correction], deps_factory=aload_session
+    ),
+    "refused": _answer_agent(
+        "validated-refused", output_validators=[refuse_everything], output_retries=1, on_output_invalid=apologize
+    ),
+    "structured": _answer_agent("validated-structured", output_validators=[positive_amount], response_model=Amount),
+}
+
+
+@workflow.defn
+class ValidatedWorkflow(AgentWorkflow):
+    __gwenflow_agents__ = list(VALIDATED_AGENTS.values())
+
+    @workflow.run
+    async def run(self, agent: str) -> list:
+        response = await self.run_agent(VALIDATED_AGENTS[agent], "Résultat ?", deps={"client": "ACME"})
+        parsed = response.parsed.model_dump() if isinstance(response.parsed, BaseModel) else None
+        return [response.content, response.finish_reason, parsed, type(response.parsed).__name__]
+
+
+def _run_validated(agent):
+    workflow_id = f"wf-validated-{agent}"
+
+    async def go():
+        async with await _env() as env:
+            opts = _options(ValidatedWorkflow)
+            async with Worker(env.client, task_queue="q", **opts):
+                out = await env.client.execute_workflow(
+                    ValidatedWorkflow.run,
+                    agent,
+                    id=workflow_id,
+                    task_queue="q",
+                    execution_timeout=timedelta(seconds=40),
+                )
+                history = await env.client.get_workflow_handle(workflow_id).fetch_history()
+                calls, seen = dict(CALLS), list(SEEN)
+                await Replayer(workflows=opts["workflows"], workflow_runner=opts["workflow_runner"]).replay_workflow(
+                    history
+                )
+                return out, history, calls, seen
+
+    return asyncio.run(go())
+
+
+def test_output_validators_run_in_an_activity_of_a_durable_run():
+    (content, finish_reason, _, _), history, calls, seen = _run_validated("corrected")
+
+    assert content == "réponse 1 [validée pour ACME]"
+    assert finish_reason == "stop"
+    assert seen == [
+        {"deps": {"client": "ACME"}, "retry": 0, "roles": ["user", "assistant"], "text": "réponse 0"},
+        {
+            "deps": {"client": "ACME"},
+            "retry": 1,
+            "roles": ["user", "assistant", "user", "assistant"],
+            "text": "réponse 1",
+        },
+    ]
+    # Each answer is judged in an activity; the correction is a model request like any other.
+    assert _activity_types(history) == [
+        "gwenflow__validated__model_request",
+        "gwenflow__validated__validate_output",
+        "gwenflow__validated__model_request",
+        "gwenflow__validated__validate_output",
+    ]
+    assert CALLS == calls and SEEN == seen  # the replay called no model and no validator
+
+
+def test_output_validators_of_a_durable_run_read_the_deps_the_factory_built():
+    (content, _, _, _), _, _, seen = _run_validated("factory")
+    assert content == "réponse 1 [validée pour ACME]"
+    assert seen[0]["deps"] == LedgerSession(client="ACME", loaded_by="async factory")
+
+
+def test_an_answer_refused_to_the_end_in_a_durable_run():
+    (content, finish_reason, _, _), history, _, seen = _run_validated("refused")
+
+    assert finish_reason == "output_invalid"
+    assert content == "Pas de réponse fiable pour ACME (dernière : réponse 1)."  # `on_output_invalid`, in the activity
+    assert seen == ["réponse 0", "réponse 1"]
+    assert len(_activity_types(history)) == 4
+
+
+def test_a_structured_answer_crosses_the_validation_activity_as_its_model():
+    (content, finish_reason, parsed, parsed_type), _, _, seen = _run_validated("structured")
+
+    assert finish_reason == "stop"
+    assert seen == [Amount(amount=0), Amount(amount=1)]  # the validator receives the model, not a dict
+    assert (parsed, parsed_type) == ({"amount": 1, "checked": True}, "Amount")
+    assert content == '{"amount":1,"checked":true}'
+
+
+def test_an_agent_with_output_validators_is_accepted_by_the_worker():
+    worker_options(agents=[VALIDATED_AGENTS["corrected"]])
+    names = [a.__temporal_activity_definition.name for a in VALIDATED_AGENTS["corrected"].durability.activities]
+    assert "gwenflow__validated__validate_output" in names
+
+
+# -- output_history in a durable run -------------------------------------------
+
+KEPT_AGENTS = {
+    mode: _answer_agent(f"validated-keeps-{mode}", output_validators=[accept_the_correction], output_history=mode)
+    for mode in ("returned", "model")
+}
+
+
+@workflow.defn
+class KeptHistoryWorkflow(AgentWorkflow):
+    __gwenflow_agents__ = list(KEPT_AGENTS.values())
+
+    @workflow.run
+    async def run(self, mode: str) -> list:
+        response = await self.run_agent(KEPT_AGENTS[mode], "Résultat ?", deps={"client": "ACME"})
+        return [response.content, [m.content for m in response.messages if m.role == "assistant"]]
+
+
+@pytest.mark.parametrize("mode", ["returned", "model"])
+def test_what_the_history_keeps_in_a_durable_run(mode):
+    workflow_id = f"wf-kept-{mode}"
+
+    async def go():
+        async with await _env() as env:
+            opts = _options(KeptHistoryWorkflow)
+            async with Worker(env.client, task_queue="q", **opts):
+                out = await env.client.execute_workflow(
+                    KeptHistoryWorkflow.run,
+                    mode,
+                    id=workflow_id,
+                    task_queue="q",
+                    execution_timeout=timedelta(seconds=40),
+                )
+                history = await env.client.get_workflow_handle(workflow_id).fetch_history()
+                await Replayer(workflows=opts["workflows"], workflow_runner=opts["workflow_runner"]).replay_workflow(
+                    history
+                )
+                return out
+
+    content, assistant_texts = asyncio.run(go())
+
+    assert content == "réponse 1 [validée pour ACME]"  # the caller receives the validators' result in both modes
+    # The accepted answer in the history: as rewritten in the activity, or as the model wrote it.
+    assert assistant_texts == [content if mode == "returned" else "réponse 1"]
+
+
+# -- validate_arguments and dynamic_instructions in a durable run ---------------
+
+PROMPTS = []
+
+
+class CheckedChat(ChatBase):
+    """Calls `add_year` with a bad argument, then a good one, then answers; records the system prompts."""
+
+    async def ainvoke(self, input=None, **kw):
+        PROMPTS.append(next((m.get("content") for m in input if m.get("role") == "system"), None))
+        results = [m.get("content") for m in input if m.get("role") == "tool"]
+        if len(results) == 0:
+            return ModelResponse(parts=[ToolCall(id="c1", name="add_year", arguments='{"year": "soon"}')])
+        if len(results) == 1:
+            return ModelResponse(parts=[ToolCall(id="c2", name="add_year", arguments='{"year": "2025"}')])
+        return ModelResponse(parts=[TextContent(content=" | ".join(results))])
+
+    def invoke(self, *a, **k):
+        raise NotImplementedError
+
+    def stream(self, *a, **k):
+        raise NotImplementedError
+
+    async def astream(self, *a, **k):
+        raise NotImplementedError
+        yield
+
+
+def add_year(year: int) -> str:
+    """The year after."""
+    return str(year + 1)
+
+
+def turn_note(ctx: RunContext[dict]) -> str:
+    return f"Tool results so far: {len([m for m in ctx.messages if m.role == 'tool'])}."
+
+
+CHECKED_AGENT = Agent(
+    name="checked",
+    llm=CheckedChat(model="gpt-5-mini", context_window=128000),
+    instructions="You count years.",
+    tools=[Tool(add_year, typed_schema=True, validate_arguments=True)],
+    dynamic_instructions=turn_note,
+    history=_history(),
+    durability=TemporalDurability(),
+)
+
+
+@workflow.defn
+class CheckedWorkflow(AgentWorkflow):
+    __gwenflow_agents__ = [CHECKED_AGENT]
+
+    @workflow.run
+    async def run(self) -> list:
+        response = await self.run_agent(CHECKED_AGENT, "2025 ?", deps={"client": "ACME"})
+        return [response.content, response.output_retries]
+
+
+def test_validated_arguments_and_dynamic_instructions_in_a_durable_run():
+    PROMPTS.clear()
+
+    async def go():
+        async with await _env() as env:
+            opts = _options(CheckedWorkflow)
+            async with Worker(env.client, task_queue="q", **opts):
+                out = await env.client.execute_workflow(
+                    CheckedWorkflow.run, id="wf-checked", task_queue="q", execution_timeout=timedelta(seconds=40)
+                )
+                history = await env.client.get_workflow_handle("wf-checked").fetch_history()
+                await Replayer(workflows=opts["workflows"], workflow_runner=opts["workflow_runner"]).replay_workflow(
+                    history
+                )
+                return out
+
+    content, output_retries = asyncio.run(go())
+
+    # The bad call never reached the tool: the model read what was wrong, and the good one was converted.
+    refused, accepted = content.split(" | ")
+    assert refused.startswith("Invalid arguments for tool 'add_year':") and "- year:" in refused
+    assert accepted == "2026"
+    assert output_retries == 0
+    # The instructions of each turn were computed in the workflow and sent with each model request.
+    assert [p.rsplit("\n\n", 1)[-1] for p in PROMPTS] == [f"Tool results so far: {n}." for n in (0, 1, 2)]

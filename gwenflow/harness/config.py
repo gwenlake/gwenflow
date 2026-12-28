@@ -4,7 +4,9 @@
 frontmatter) and the frontmatter of ``subagents/<name>/AGENT.md``. Shared with Pydantic AI:
 ``model``, ``name``, ``description``, ``instructions``, ``model_settings``, ``capabilities``,
 ``output_schema``, ``metadata``. Added by gwenflow: ``version``, ``templating``, ``max_turns``,
-``guardrails``, ``knowledge``, ``tool_guidance``, ``long_term_memory``. Unknown keys are refused.
+``guardrails``, ``knowledge``, ``tool_guidance``, ``long_term_memory``, and the controls of a run:
+``dynamic_instructions``, ``prepare_tools``, ``output_validators``, ``output_retries``, ``on_output_invalid``, ``output_history``,
+and the schema of its tools: ``typed_tool_schemas``, ``validate_tool_arguments``. Unknown keys are refused.
 """
 
 from typing import Any, Dict, List, Literal, Optional, Union
@@ -102,6 +104,34 @@ class _Settings(_Strict):
     model_settings: Dict[str, Any] = Field(default_factory=dict)
     """Set on the chat backend: ``temperature``, ``max_tokens``, ``reasoning_effort``, ..."""
     max_turns: Optional[int] = None
+    dynamic_instructions: Optional[str] = None
+    """gwenflow: the function that returns the instructions added to the prompt on each turn."""
+    prepare_tools: Optional[str] = None
+    """gwenflow: the function that chooses the tools offered to the model on each turn. As the
+    other functions below, it is named ``file.function`` and lives in ``functions/file.py`` of
+    the harness; ``function`` alone is enough when one file only defines it."""
+    output_validators: List[str] = Field(default_factory=list)
+    """gwenflow: the functions that check the final answer, in order."""
+    output_retries: Optional[int] = Field(default=None, ge=0)
+    """gwenflow: how many corrections the output validators may ask the model for."""
+    on_output_invalid: Optional[str] = None
+    """gwenflow: the function that supplies the text returned when the answer is refused to the end."""
+    output_history: Optional[Literal["returned", "model"]] = None
+    """gwenflow: the text of an accepted answer the history keeps: ``returned`` (the default), what the
+    validators made of it; ``model``, what the model wrote."""
+    typed_tool_schemas: bool = False
+    """gwenflow: the schemas of the functions of ``tools/*.py`` follow their annotations
+    (``List[str]`` is an array, ``Optional[int]`` an integer). For the functions the harness wraps
+    itself: a tool file that builds its own ``Tool(...)`` objects keeps what it set, and so do the
+    tools given in code, those of the skills' scripts and the MCP tools."""
+    validate_tool_arguments: bool = False
+    """gwenflow: the arguments the model sends to the same functions are validated against their
+    annotations before the tool runs. Implies ``typed_tool_schemas``."""
+
+    @field_validator("output_validators", mode="before")
+    @classmethod
+    def _one_or_many_validators(cls, value: Any) -> Any:
+        return [value] if isinstance(value, str) else value
 
 
 class HarnessConfig(_Settings):
